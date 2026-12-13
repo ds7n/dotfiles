@@ -1,0 +1,84 @@
+# --- Environment & Secrets ---
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+id_rsa
+id_ed25519
+*.p12
+*.pfx
+credentials.json
+service-account*.json
+secrets.yaml
+
+# --- Data (per CLAUDE.md: data/ always gitignored) ---
+data/
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# --- Rust ---
+target/
+
+# --- Node ---
+node_modules/
+.npm/
+
+# --- Go ---
+vendor/
+
+# --- Editor/IDE ---
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+._*
+
+# --- Data ---
+*.db
+*.sqlite
+*.sqlite3
+
+# --- Logs ---
+*.log
+
+# --- Claude Code ---
+# Blanket-ignore everything under any .claude/ directory (private machine
+# state: memory, sessions, projects, local settings, plugin cache, etc.),
+# then explicitly un-ignore the shareable config a project may commit on
+# purpose. Order matters: the un-ignore lines must follow the blanket rule.
+**/.claude/**
+!**/.claude/
+!**/.claude/commands/
+!**/.claude/commands/**
+!**/.claude/agents/
+!**/.claude/agents/**
+!**/.claude/hooks/
+!**/.claude/hooks/**
+!**/.claude/settings.json
+# Local-only overrides stay ignored even within an un-ignored .claude/
+**/.claude/settings.local.json
+
+# Project working docs kept local (edited by /sync, never committed)
+CLAUDE.md
+TODO.md
+

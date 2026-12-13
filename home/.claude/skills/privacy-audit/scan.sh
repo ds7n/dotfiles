@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# privacy-audit/scan.sh — READ-ONLY detector for personal / private / local
+# data in a git repo's working tree AND full git history.
+#
+# It NEVER modifies files, refs, or history. Output is a categorized report on
+# stdout; exit code 1 if any findings, 0 if clean.
+#
+# Usage:
+#   scan.sh [extra_term ...]
+# Extra terms are added to the personal-identifier search (case-insensitive
+# literal). Run from inside the target git repo.
+#
+# What it derives automatically (so it works for any user, not hard-coded):
+#   - git config user.name tokens + user.email + email domain
+#   - $USER, basename of $HOME, $PWD path components
+#   - git remote hosts, `hostname`
+# Plus a fixed pattern library: home/abs paths, RFC1918 + link-local IPs,
+# secrets/keys/tokens, .env files, and email addresses.
+
+set -uo pipefail
+
+if ! git rev-parse --git-dir >/dev/null 2>&1; then
+  echo "privacy-audit: not inside a git repository" >&2
+  exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# 1. Derive personal/local literal terms from the environment.
+# ---------------------------------------------------------------------------
+declare -A TERMS=()           # set -> dedupe; key = lowercased term
+# Generic words + public git hosts that would only create false positives.
+STOP=" home users user src lib bin usr var opt tmp etc the and com net org dev www \
+ server client main master test tests data file files name build release debug dist \
+ target node app api web src docs doc github gitlab bitbucket github.com gitlab.com \
+ bitbucket.org users.noreply.github.com noreply localhost local "
+# Exclude the repo/project name itself — it is expected everywhere and is not private.
+repo_name="$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+[ -n "$repo_name" ] && STOP="$STOP $repo_name "
+
+add_term() {
+  local t
+  t="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  [ "${#t}" -ge 3 ] || return 0          # skip very short tokens (false positives)
+  case "$STOP" in *" $t "*) return 0 ;; esac
+  TERMS["$t"]=1
+}
+
+# git identity
+add_term "$(git config user.name 2>/dev/null)"
+for tok in $(git config user.name 2>/dev/null); do add_term "$tok"; done
+email="$(git config user.email 2>/dev/null)"
+if [ -n "$email" ]; then
+  add_term "$email"
+  add_term "${email#*@}"                  # domain
+  add_term "${email%@*}"                  # local part
+fi
+
+# environment / paths
+add_term "${USER:-}"
+[ -n "${HOME:-}" ] && add_term "$(basename "$HOME")"
+IFS='/' read -ra parts <<< "$PWD"
+for p in "${parts[@]}"; do add_term "$p"; done
+
+# git remotes (hosts) + hostname
+while read -r _name url _rest; do
+  [ -n "${url:-}" ] || continue
+  host="${url#*@}"; host="${host%%:*}"; host="${host%%/*}"   # forgejo:org/x or git@h:..
+  add_term "$host"
+done < <(git remote -v 2>/dev/null)
+add_term "$(hostname 2>/dev/null)"
+
+# caller-supplied extra terms
+for arg in "$@"; do add_term "$arg"; done
+
+# Build an alternation regex of escaped literal terms, word-bounded so short
+# tokens (e.g. "proj") don't match inside larger words ("pin-project-lite").
+PERSONAL_ALT=""
+for t in "${!TERMS[@]}"; do
+  esc="$(printf '%s' "$t" | sed 's/[.[\*^$()+?{|]/\\&/g')"
+  PERSONAL_ALT="${PERSONAL_ALT:+$PERSONAL_ALT|}$esc"
+done
+PERSONAL_RE=""
+[ -n "$PERSONAL_ALT" ] && PERSONAL_RE="\\b(${PERSONAL_ALT})\\b"
+
+# ---------------------------------------------------------------------------
+# 2. Fixed pattern library (same for every user).
+# ---------------------------------------------------------------------------
+PATH_RE='/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+'
+IP_RE='\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b|\b172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}\b|\b169\.254\.[0-9]{1,3}\.[0-9]{1,3}\b'
+SECRET_RE='-----BEGIN [A-Z ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|(password|passwd|secret|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret)["'"'"' ]*[:=]|[Bb]earer[ ]+[A-Za-z0-9._-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}'
+EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+
+FOUND=0
+
+# scan_tree CATEGORY REGEX  — working tree (tracked + untracked, skip ignored)
+scan_tree() {
+  local cat="$1" re="$2" out
+  [ -n "$re" ] || return 0
+  out="$(git grep -I -n -E -i --untracked -e "$re" -- . 2>/dev/null | grep -vF 'privacy-audit-report.md' | head -100)"
+  if [ -n "$out" ]; then
+    FOUND=1
+    printf '\n## %s — working tree\n%s\n' "$cat" "$out"
+    [ "$(printf '%s\n' "$out" | wc -l)" -ge 100 ] && printf '  ... (truncated at 100)\n'
+  fi
+}
+
+# scan_history CATEGORY REGEX — every blob across all refs
+scan_history() {
+  local cat="$1" re="$2" out
+  [ -n "$re" ] || return 0
+  out="$(git grep -I -n -E -i -e "$re" $(git rev-list --all 2>/dev/null) 2>/dev/null | head -60)"
+  if [ -n "$out" ]; then
+    FOUND=1
+    printf '\n## %s — git HISTORY\n%s\n' "$cat" "$out"
+    [ "$(printf '%s\n' "$out" | wc -l)" -ge 60 ] && printf '  ... (truncated at 60)\n'
+  fi
+}
+
+echo "# privacy-audit report"
+echo
+echo "Derived personal/local terms searched: ${PERSONAL_ALT:-<none>}"
+
+# 3. Commit-identity check (history-only signal).
+ids="$(git log --all --format='%an <%ae>%n%cn <%ce>' 2>/dev/null | sort -u)"
+echo
+echo "## Commit identities in history"
+printf '%s\n' "$ids"
+
+# 4. Run all scans (working tree + history).
+for pair in "Personal/local terms|$PERSONAL_RE" \
+            "Filesystem paths|$PATH_RE" \
+            "Private IP addresses|$IP_RE" \
+            "Secrets / keys / tokens|$SECRET_RE" \
+            "Email addresses|$EMAIL_RE"; do
+  cat="${pair%%|*}"; re="${pair#*|}"
+  scan_tree "$cat" "$re"
+  scan_history "$cat" "$re"
+done
+
+# 5. .env files (tracked now or anywhere in history).
+env_tree="$(git ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$')"
+env_hist="$(git log --all --diff-filter=A --name-only --format= 2>/dev/null | sort -u | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$')"
+if [ -n "$env_tree$env_hist" ]; then
+  FOUND=1
+  echo
+  echo "## .env files"
+  [ -n "$env_tree" ] && printf 'tracked now:\n%s\n' "$env_tree"
+  [ -n "$env_hist" ] && printf 'present in history:\n%s\n' "$env_hist"
+fi
+
+echo
+if [ "$FOUND" -eq 0 ]; then
+  echo "RESULT: clean — no personal/private/local data found in tree or history."
+  exit 0
+else
+  echo "RESULT: findings above. See the skill's remediation section."
+  exit 1
+fi

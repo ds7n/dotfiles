@@ -1,0 +1,34 @@
+[core]
+	pager = delta
+	excludesfile = ~/.config/git/ignore
+	hooksPath = ~/.config/git/hooks
+[interactive]
+	diffFilter = delta --color-only
+[delta]
+	navigate = true
+	side-by-side = true
+	syntax-theme = tokyonight_night
+	minus-style = syntax "#37222c"
+	minus-emph-style = syntax "#713137"
+	plus-style = syntax "#20303b"
+	plus-emph-style = syntax "#2e5049"
+	line-numbers-minus-style = "#f7768e"
+	line-numbers-plus-style = "#9ece6a"
+	line-numbers-zero-style = "#565f89"
+	hunk-header-style = file line-number syntax
+	hunk-header-decoration-style = "#565f89" ul
+	file-style = "#7aa2f7" bold
+	file-decoration-style = "#7aa2f7" ul
+[merge]
+	conflictstyle = diff3
+[diff]
+	colorMoved = default
+[credential "https://github.com"]
+	helper =
+	helper = !gh auth git-credential
+[credential "https://gist.github.com"]
+	helper =
+	helper = !gh auth git-credential
+# Per-machine identity and overrides (untracked). Keep last so it wins.
+[include]
+	path = ~/.gitconfig.local

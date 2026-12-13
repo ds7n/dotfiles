@@ -1,0 +1,6 @@
+# The global git ignore hides .claude/ contents and CLAUDE.md; this repo tracks them on purpose.
+!home/.claude/**
+home/.claude/settings.local.json
+
+# Local working docs (never committed)
+docs/

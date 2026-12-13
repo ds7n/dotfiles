@@ -1,0 +1,44 @@
+# CLI tools, installed per user by `mise install` (same on macOS and Linux).
+# OS-level basics (git, curl, tmux, zsh, stow, btop) come from apt/brew in install.sh.
+
+[tools]
+# Files, search, viewing
+ripgrep  = "latest"
+fd       = "latest"
+bat      = "latest"
+eza      = "latest"
+fzf      = "latest"
+glow     = "latest"
+"github:bensadeh/tailspin" = "latest"   # tspin: log highlighter
+
+# Git
+gh         = "latest"
+lazygit    = "latest"
+delta      = "latest"
+difftastic = "latest"
+betterleaks = "latest"                  # used by the global pre-commit hook
+
+# Prompt
+starship = "latest"
+
+# Data
+jq    = "latest"
+gojq  = "latest"
+yq    = "latest"
+
+# System
+duf      = "latest"
+dust     = "latest"
+"github:dalance/procs" = "latest"
+sd       = "latest"
+tealdeer = "latest"                     # tldr
+
+# Languages and formatters (also used by Claude Code hooks)
+node       = "lts"
+uv         = "latest"
+ruff       = "latest"
+shellcheck = "latest"
+shfmt      = "latest"
+taplo      = "latest"
+"npm:prettier" = "latest"
+"npm:pyright"  = "latest"

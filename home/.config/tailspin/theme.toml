@@ -1,0 +1,103 @@
+# Tokyo Night theme for tailspin v5
+# Palette reference:
+#   red:       #f7768e    green:    #9ece6a
+#   yellow:    #e0af68    blue:     #7aa2f7
+#   magenta:   #bb9af7    cyan:     #7dcfff
+
+[[keywords]]
+words = ['null', 'true', 'false']
+style = { fg = "magenta", italic = true }
+
+[[keywords]]
+words = ['GET']
+style = { fg = "green" }
+
+[[keywords]]
+words = ['POST']
+style = { fg = "yellow" }
+
+[[keywords]]
+words = ['PUT', 'PATCH']
+style = { fg = "cyan" }
+
+[[keywords]]
+words = ['DELETE']
+style = { fg = "red" }
+
+[[keywords]]
+words = ['ERROR', 'FAIL', 'FAILED', 'FATAL', 'CRITICAL', 'PANIC']
+style = { fg = "red" }
+
+[[keywords]]
+words = ['WARN', 'WARNING']
+style = { fg = "yellow" }
+
+[[keywords]]
+words = ['INFO']
+style = { fg = "blue" }
+
+[[keywords]]
+words = ['DEBUG', 'TRACE']
+style = { fg = "cyan" }
+
+[[keywords]]
+words = ['OK', 'SUCCESS', 'PASS', 'PASSED']
+style = { fg = "green" }
+
+[dates]
+date = { fg = "magenta" }
+time = { fg = "blue" }
+zone = { fg = "cyan" }
+separator = { faint = true }
+
+[numbers]
+number = { fg = "yellow" }
+
+[urls]
+http = { fg = "red", faint = true }
+https = { fg = "green", faint = true }
+host = { fg = "blue" }
+path = { fg = "cyan" }
+query_params_key = { fg = "magenta" }
+query_params_value = { fg = "yellow" }
+symbols = { faint = true }
+
+[ip_addresses]
+number = { fg = "cyan", italic = true }
+letter = { fg = "magenta", italic = true }
+separator = { faint = true }
+
+[quotes]
+style = { fg = "green" }
+quotes_token = '"'
+
+[paths]
+segment = { fg = "cyan", italic = true }
+separator = { faint = true }
+
+[uuids]
+number = { fg = "blue", italic = true }
+letter = { fg = "magenta", italic = true }
+dash = { faint = true }
+
+[pointers]
+number = { fg = "blue", italic = true }
+letter = { fg = "magenta", italic = true }
+separator = { faint = true }
+
+[key_value_pairs]
+key = { fg = "blue" }
+separator = { faint = true }
+
+[processes]
+name = { fg = "green" }
+bracket = { faint = true }
+id = { fg = "yellow" }
+
+[json]
+key = { fg = "blue" }
+quote_token = { fg = "blue", faint = true }
+curly_bracket = { faint = true }
+square_bracket = { faint = true }
+comma = { faint = true }
+colon = { faint = true }

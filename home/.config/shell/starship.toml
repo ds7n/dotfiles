@@ -1,0 +1,89 @@
+# Starship template: common.sh fills __HOSTNAME_COLOR__ into ~/.cache/starship.toml
+# Minimal Starship Configuration - Tokyo Night Theme
+# Clean prompt: user@host ~/directory $
+
+# Global prompt configuration - minimal elements only
+format = """
+$username\
+$hostname\
+$directory\
+$git_branch\
+$jobs\
+$battery\
+$status\
+$character"""
+
+add_newline = false
+
+# Timeout for commands (milliseconds)
+command_timeout = 500
+
+# Directory module - always shown
+[directory]
+truncation_length = 2
+truncate_to_repo = true
+format = "[:](fg:#a9b1d6)[$path]($style)"
+style = "fg:#7aa2f7"  # Tokyo Night blue
+read_only = " 🔒"
+truncation_symbol = "…/"
+disabled = false
+
+[directory.substitutions]
+
+# Git branch - show current branch
+[git_branch]
+format = " [$branch]($style)"
+symbol = ""
+style = "fg:#bb9af7"  # Tokyo Night magenta/purple
+truncation_length = 20
+
+# Git status - disabled (too noisy)
+[git_status]
+disabled = true
+
+# Character - prompt symbol
+[character]
+success_symbol = "[❯](fg:#565f89)"  # Tokyo Night comment grey
+error_symbol = "[❯](fg:#f7768e)"  # Tokyo Night red for errors
+vimcmd_symbol = "[❮](fg:#565f89)"
+format = "$symbol "
+
+# Username - only show when not your usual user
+[username]
+style_user = "fg:#7aa2f7"  # Tokyo Night blue
+style_root = "fg:#f7768e"  # Tokyo Night red
+format = "[$user]($style)"
+disabled = false
+show_always = true
+
+# Hostname - only show when SSH'd
+[hostname]
+ssh_only = true
+format = "[@](fg:#565f89)[$hostname]($style)"
+style = "fg:__HOSTNAME_COLOR__"  # filled per host by ~/.config/shell/common.sh
+disabled = false
+
+# Battery - only show when low
+[battery]
+full_symbol = "🔋"
+charging_symbol = "⚡"
+discharging_symbol = "💀"
+format = "[$symbol$percentage]($style) "
+
+[[battery.display]]
+threshold = 20
+style = "fg:#f7768e"  # Tokyo Night red
+
+# Jobs - background jobs indicator
+[jobs]
+symbol = "✦ "
+number_threshold = 1
+format = "[$symbol$number]($style) "
+style = "fg:#e0af68"  # Tokyo Night yellow
+
+# Status - exit code of last command
+[status]
+style = "fg:#f7768e"  # Tokyo Night red
+symbol = "✖ "
+format = '[$symbol$status]($style) '
+disabled = true

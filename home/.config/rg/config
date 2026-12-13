@@ -1,0 +1,5 @@
+--colors=match:fg:122,162,247
+--colors=match:style:bold
+--colors=line:fg:158,206,106
+--colors=path:fg:187,154,247
+--colors=column:fg:224,175,104
