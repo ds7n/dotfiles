@@ -48,7 +48,11 @@ HTTPS requests to the hosts you list.
    `sandbox.credentials.envVars` with `injectHosts`, and set `sandbox.network.tlsTerminate`.
 4. Run `claude-secure -c` to check, then `claude-secure` to start.
 
-It refuses to start if any secret lacks a mask. Tests: `tests/claude-secure.sh`.
+It refuses to start if any secret lacks a mask. A reference that won't resolve
+(deleted item, typo, no vault access) is skipped with a warning, and Claude
+starts with the remaining secrets, or none if 1Password is unreachable.
+`claude-secure -c` reports the same problems and exits non-zero.
+Tests: `tests/claude-secure.sh`.
 
 ## Layout
 

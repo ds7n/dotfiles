@@ -9,6 +9,11 @@
 # that host names and LAN addresses stay out of the shared dotfiles. Refuses to
 # start if any secret lacks a mask entry with injectHosts, since an unmasked
 # secret would reach sandboxed commands in plaintext.
+#
+# Before launching, every reference is resolved once. A secret that will not
+# resolve (deleted item, typo, no vault access) is skipped with a warning and
+# Claude starts with the rest; if 1Password itself is unreachable, Claude starts
+# with no secrets. --check reports the same problems and exits non-zero.
 set -euo pipefail
 
 ENV_FILE="${CLAUDE_SECURE_ENV:-$HOME/.config/claude/secrets.env}"
@@ -16,9 +21,10 @@ TOKEN_FILE="${CLAUDE_SECURE_TOKEN:-$HOME/.config/op/claude-sa-token}"
 SECURE_SETTINGS="${CLAUDE_SECURE_SETTINGS:-$HOME/.config/claude/secure-settings.json}"
 SETTINGS="$HOME/.claude/settings.json"
 
-if [[ -t 2 ]]; then G=$'\e[32m'; R=$'\e[31m'; N=$'\e[0m'; else G=; R=; N=; fi
-ok()  { printf '%s ok%s %s\n' "$G" "$N" "$1" >&2; }
-die() { printf '%serror:%s %s\n' "$R" "$N" "$1" >&2; exit 1; }
+if [[ -t 2 ]]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else G=; Y=; R=; N=; fi
+ok()   { printf '%s ok%s %s\n' "$G" "$N" "$1" >&2; }
+warn() { printf '%swarning:%s %s\n' "$Y" "$N" "$1" >&2; }
+die()  { printf '%serror:%s %s\n' "$R" "$N" "$1" >&2; exit 1; }
 
 usage() {
     cat <<USAGE
@@ -33,9 +39,11 @@ Files:
 USAGE
 }
 
-SECRETS=()
+SECRETS=()    # names, in file order
+REFS=()       # op:// reference for each name, same index
+RESOLVED=()   # NAME=op://... for each secret that resolved
 
-# Fill SECRETS with each name in the env file, rejecting anything but op:// references.
+# Fill SECRETS/REFS from the env file, rejecting anything but op:// references.
 # Runs in the main shell (never a subshell) so that die stops the launch.
 _load_secret_names() {
     local line name value n=0
@@ -45,8 +53,36 @@ _load_secret_names() {
         [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || die "$ENV_FILE:$n: expected NAME=op://..."
         name="${BASH_REMATCH[1]}"; value="${BASH_REMATCH[2]}"
         [[ "$value" == op://* ]] || die "$ENV_FILE:$n: $name is not an op:// reference (no plaintext secrets here)"
-        SECRETS+=("$name")
+        SECRETS+=("$name"); REFS+=("$value")
     done < "$ENV_FILE"
+}
+
+# Strip op's "[ERROR] 2026/01/02 03:04:05 " prefix and keep the first line.
+_op_msg() { sed -E '1!d; s/^\[ERROR\] [0-9/]+ [0-9:]+ //' "$1"; }
+
+# Resolve each reference once (the value goes to /dev/null) and fill RESOLVED
+# with the ones that work. Returns 1 if anything failed.
+_resolve() {
+    local token err i failed=0
+    token="$(<"$TOKEN_FILE")"
+    err="$(mktemp)"
+    if ! OP_SERVICE_ACCOUNT_TOKEN="$token" op whoami >/dev/null 2>"$err"; then
+        warn "1Password unavailable: $(_op_msg "$err")"
+        warn "check the token in $TOKEN_FILE and your network"
+        rm -f -- "$err"
+        return 1
+    fi
+    for i in "${!SECRETS[@]}"; do
+        if OP_SERVICE_ACCOUNT_TOKEN="$token" op read --no-newline "${REFS[$i]}" >/dev/null 2>"$err"; then
+            RESOLVED+=("${SECRETS[$i]}=${REFS[$i]}")
+        else
+            warn "${SECRETS[$i]} (${REFS[$i]}): $(_op_msg "$err")"
+            failed=1
+        fi
+    done
+    rm -f -- "$err"
+    if (( failed )); then warn "fix or remove the reference(s) above in $ENV_FILE"; fi
+    return "$failed"
 }
 
 # Fail unless every secret has a mask entry with at least one injectHost. Claude
@@ -88,7 +124,20 @@ case "${1:-}" in
 esac
 
 _preflight
-if (( CHECK )); then ok "setup valid: $(IFS=,; echo "${SECRETS[*]}")"; exit 0; fi
 
-OP_SERVICE_ACCOUNT_TOKEN="$(<"$TOKEN_FILE")" exec op run --no-masking --env-file="$ENV_FILE" -- \
-    env -u OP_SERVICE_ACCOUNT_TOKEN claude --settings "$SECURE_SETTINGS" "$@"
+if (( CHECK )); then
+    _resolve || die "setup has problems (see warnings above)"
+    ok "setup valid: $(IFS=,; echo "${SECRETS[*]}")"
+    exit 0
+fi
+
+_resolve || true
+if (( ${#RESOLVED[@]} == 0 )); then
+    warn "starting Claude with no secrets"
+    exec claude --settings "$SECURE_SETTINGS" "$@"
+fi
+ok "secrets: $(printf '%s\n' "${RESOLVED[@]%%=*}" | paste -sd, -)"
+
+# op run resolves op:// references found in its environment; claude never sees the token.
+exec env OP_SERVICE_ACCOUNT_TOKEN="$(<"$TOKEN_FILE")" "${RESOLVED[@]}" \
+    op run --no-masking -- env -u OP_SERVICE_ACCOUNT_TOKEN claude --settings "$SECURE_SETTINGS" "$@"
