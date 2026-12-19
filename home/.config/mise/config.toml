@@ -18,6 +18,9 @@ delta      = "latest"
 difftastic = "latest"
 betterleaks = "latest"                  # used by the global pre-commit hook
 
+# Secrets
+op = "latest"                           # 1Password CLI, used by claude-secure
+
 # Prompt
 starship = "latest"
 

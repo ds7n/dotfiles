@@ -34,6 +34,21 @@ Files in `~` are links into this repo, so editing `~/.bashrc` edits
 | Machine-specific shell settings | `~/.shell.local` (sourced last, untracked) |
 | Machine-specific git settings | `~/.gitconfig.local` (included last, untracked) |
 | Remove all links | `stow -D -d ~/dotfiles -t ~ home` |
+| Give Claude Code secrets it can use but not read | `claude-secure` (below) |
+
+### claude-secure
+
+Starts Claude Code with secrets from a 1Password service account. Sandboxed
+commands see a placeholder; the sandbox proxy swaps in the real value only on
+HTTPS requests to the hosts you list.
+
+1. Put a read-only service account token in `~/.config/op/claude-sa-token` (mode 600).
+2. List references in `~/.config/claude/secrets.env`: `NAME=op://vault/item/field`.
+3. Give each name a mask entry in `~/.claude/settings.json` under
+   `sandbox.credentials.envVars` with `injectHosts`, and set `sandbox.network.tlsTerminate`.
+4. Run `claude-secure -c` to check, then `claude-secure` to start.
+
+It refuses to start if any secret lacks a mask. Tests: `tests/claude-secure.sh`.
 
 ## Layout
 
@@ -44,5 +59,7 @@ home/                    mirrors ~
   .config/mise/          the tool list
   .config/git/           global ignore and pre-commit secret guard
   .claude/               Claude Code: CLAUDE.md, settings, hooks, skills, agents, commands
+  .local/bin/            claude-secure
 install.sh
+tests/                   script tests
 ```
