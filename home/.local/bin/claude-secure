@@ -5,12 +5,15 @@
 # placeholder; the sandbox proxy swaps in the real value on HTTPS requests to
 # the hosts named in each `sandbox.credentials.envVars` mask entry.
 #
-# Refuses to start if any secret lacks a mask entry with injectHosts, since an
-# unmasked secret would reach sandboxed commands in plaintext.
+# Masks live in an untracked settings file (passed to claude with --settings) so
+# that host names and LAN addresses stay out of the shared dotfiles. Refuses to
+# start if any secret lacks a mask entry with injectHosts, since an unmasked
+# secret would reach sandboxed commands in plaintext.
 set -euo pipefail
 
 ENV_FILE="${CLAUDE_SECURE_ENV:-$HOME/.config/claude/secrets.env}"
 TOKEN_FILE="${CLAUDE_SECURE_TOKEN:-$HOME/.config/op/claude-sa-token}"
+SECURE_SETTINGS="${CLAUDE_SECURE_SETTINGS:-$HOME/.config/claude/secure-settings.json}"
 SETTINGS="$HOME/.claude/settings.json"
 
 if [[ -t 2 ]]; then G=$'\e[32m'; R=$'\e[31m'; N=$'\e[0m'; else G=; R=; N=; fi
@@ -26,6 +29,7 @@ Usage: $(basename "$0") [-c] [-h] [--] [claude args...]
 Files:
   secrets   $ENV_FILE   (NAME=op://vault/item/field lines only)
   token     $TOKEN_FILE   (mode 600)
+  masks     $SECURE_SETTINGS   (passed to claude with --settings)
 USAGE
 }
 
@@ -45,17 +49,20 @@ _load_secret_names() {
     done < "$ENV_FILE"
 }
 
-# Fail unless every secret has a user-scope mask entry with at least one injectHost.
+# Fail unless every secret has a mask entry with at least one injectHost. Claude
+# Code merges envVars across the user settings and the --settings file, so a
+# mask in either one counts.
 _check_masks() {
     local name masked
-    masked="$(jq -r '.sandbox.credentials.envVars // []
-        | map(select(.mode == "mask" and ((.injectHosts // []) | length) > 0)) | .[].name' "$SETTINGS")"
+    masked="$(jq -rs 'map(.sandbox.credentials.envVars // []) | add
+        | map(select(.mode == "mask" and ((.injectHosts // []) | length) > 0)) | .[].name' \
+        "$SETTINGS" "$SECURE_SETTINGS")" || die "cannot parse $SETTINGS or $SECURE_SETTINGS as JSON"
     for name in "${SECRETS[@]}"; do
         grep -qxF "$name" <<<"$masked" \
-            || die "$name has no mask entry with injectHosts in $SETTINGS; refusing to expose it"
+            || die "$name has no mask entry with injectHosts in $SECURE_SETTINGS; refusing to expose it"
     done
-    [[ "$(jq -r '.sandbox.network.tlsTerminate != null' "$SETTINGS")" == true ]] \
-        || die "sandbox.network.tlsTerminate is not set in $SETTINGS; masks would not be substituted"
+    [[ "$(jq -rs 'any(.[]; .sandbox.network.tlsTerminate != null)' "$SETTINGS" "$SECURE_SETTINGS")" == true ]] \
+        || die "sandbox.network.tlsTerminate is not set; masks would not be substituted"
 }
 
 _preflight() {
@@ -67,6 +74,7 @@ _preflight() {
     [[ "$(stat -c %a "$TOKEN_FILE" 2>/dev/null || stat -f %Lp "$TOKEN_FILE")" == 600 ]] \
         || die "$TOKEN_FILE must be mode 600: chmod 600 $TOKEN_FILE"
     [[ -f "$SETTINGS" ]] || die "missing $SETTINGS"
+    [[ -f "$SECURE_SETTINGS" ]] || die "missing $SECURE_SETTINGS"
     _load_secret_names
     (( ${#SECRETS[@]} > 0 )) || die "no secrets listed in $ENV_FILE"
     _check_masks
@@ -83,4 +91,4 @@ _preflight
 if (( CHECK )); then ok "setup valid: $(IFS=,; echo "${SECRETS[*]}")"; exit 0; fi
 
 OP_SERVICE_ACCOUNT_TOKEN="$(<"$TOKEN_FILE")" exec op run --no-masking --env-file="$ENV_FILE" -- \
-    env -u OP_SERVICE_ACCOUNT_TOKEN claude "$@"
+    env -u OP_SERVICE_ACCOUNT_TOKEN claude --settings "$SECURE_SETTINGS" "$@"

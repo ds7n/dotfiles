@@ -6,7 +6,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SUT="$REPO/home/.local/bin/claude-secure"
 WORK="$(mktemp -d)"
-trap 'rm -f -- "$WORK"/h/.claude/settings.json "$WORK"/h/.config/claude/secrets.env "$WORK"/h/.config/op/claude-sa-token "$WORK"/bin/op "$WORK"/bin/claude "$WORK"/out' EXIT
+trap 'rm -f -- "$WORK"/h/.claude/settings.json "$WORK"/h/.config/claude/secure-settings.json "$WORK"/h/.config/claude/secrets.env "$WORK"/h/.config/op/claude-sa-token "$WORK"/bin/op "$WORK"/bin/claude "$WORK"/out' EXIT
 
 PASS=0; FAIL=0
 pass() { PASS=$((PASS + 1)); printf '\e[32m ok\e[0m %s\n' "$1"; }
@@ -33,9 +33,12 @@ GOOD_SETTINGS='{"sandbox":{"network":{"tlsTerminate":{}},"credentials":{"envVars
   {"name":"TEST_PASS","mode":"mask","injectHosts":["httpbin.org"]}]}}}'
 GOOD_ENV=$'# test item\n\nTEST_USER=op://dev/test/username\nTEST_PASS=op://dev/test/password\n'
 
-# Reset fixtures to a valid setup.
+SECURE="$WORK/h/.config/claude/secure-settings.json"
+
+# Reset fixtures to a valid setup: masks in the untracked file, user settings empty.
 reset() {
-    printf '%s' "$GOOD_SETTINGS" >"$WORK/h/.claude/settings.json"
+    printf '%s' "$GOOD_SETTINGS" >"$SECURE"
+    printf '{}' >"$WORK/h/.claude/settings.json"
     printf '%s' "$GOOD_ENV" >"$WORK/h/.config/claude/secrets.env"
     printf 'fake-sa-token' >"$WORK/h/.config/op/claude-sa-token"
     chmod 600 "$WORK/h/.config/op/claude-sa-token"
@@ -58,9 +61,9 @@ expect_err() {
 reset; expect_ok "check passes and lists secrets" " ok setup valid: TEST_USER,TEST_PASS" -c
 reset; expect_ok "launch passes token to op" "OP_TOKEN=fake-sa-token"
 reset; expect_ok "op gets env file and no-masking" \
-    "OP_ARGS=run --no-masking --env-file=$WORK/h/.config/claude/secrets.env -- env -u OP_SERVICE_ACCOUNT_TOKEN claude --resume x" --resume x
+    "OP_ARGS=run --no-masking --env-file=$WORK/h/.config/claude/secrets.env -- env -u OP_SERVICE_ACCOUNT_TOKEN claude --settings $SECURE --resume x" --resume x
 reset; expect_ok "claude never receives the token" "CLAUDE_TOKEN=unset"
-reset; expect_ok "claude args pass through after --" "CLAUDE_ARGS=-h" -- -h
+reset; expect_ok "claude args pass through after --" "CLAUDE_ARGS=--settings $SECURE -h" -- -h
 reset; expect_ok "help shows usage" "  -c, --check   Validate the setup and exit without starting Claude" -h
 
 # Secrets file
@@ -84,20 +87,37 @@ reset; printf '%s\nEXTRA=op://dev/x/y\n' "$GOOD_ENV" >"$WORK/h/.config/claude/se
 expect_err "unmasked secret refuses to start" "EXTRA has no mask entry with injectHosts" -c
 reset; printf '%s' '{"sandbox":{"network":{"tlsTerminate":{}},"credentials":{"envVars":[
   {"name":"TEST_USER","mode":"mask","injectHosts":["httpbin.org"]},
-  {"name":"TEST_PASS","mode":"mask","injectHosts":[]}]}}}' >"$WORK/h/.claude/settings.json"
+  {"name":"TEST_PASS","mode":"mask","injectHosts":[]}]}}}' >"$SECURE"
 expect_err "mask with empty injectHosts refused" "TEST_PASS has no mask entry with injectHosts" -c
 reset; printf '%s' '{"sandbox":{"network":{"tlsTerminate":{}},"credentials":{"envVars":[
   {"name":"TEST_USER","mode":"mask","injectHosts":["httpbin.org"]},
-  {"name":"TEST_PASS","mode":"deny","injectHosts":["httpbin.org"]}]}}}' >"$WORK/h/.claude/settings.json"
+  {"name":"TEST_PASS","mode":"deny","injectHosts":["httpbin.org"]}]}}}' >"$SECURE"
 expect_err "deny entry is not a mask" "TEST_PASS has no mask entry with injectHosts" -c
 reset; printf '%s' '{"sandbox":{"credentials":{"envVars":[
   {"name":"TEST_USER","mode":"mask","injectHosts":["httpbin.org"]},
-  {"name":"TEST_PASS","mode":"mask","injectHosts":["httpbin.org"]}]}}}' >"$WORK/h/.claude/settings.json"
+  {"name":"TEST_PASS","mode":"mask","injectHosts":["httpbin.org"]}]}}}' >"$SECURE"
 expect_err "missing tlsTerminate refused" "sandbox.network.tlsTerminate is not set" -c
 reset; printf '%s' '{"sandbox":{"network":{"tlsTerminate":{}},"credentials":{"envVars":[
   {"name":"TEST_USERX","mode":"mask","injectHosts":["h"]},
-  {"name":"TEST_PASS","mode":"mask","injectHosts":["h"]}]}}}' >"$WORK/h/.claude/settings.json"
+  {"name":"TEST_PASS","mode":"mask","injectHosts":["h"]}]}}}' >"$SECURE"
 expect_err "mask name must match exactly" "TEST_USER has no mask entry with injectHosts" -c
+
+# Separate masks file
+reset; rm "$SECURE"
+expect_err "missing masks file refused" "missing $SECURE" -c
+reset; printf '{not json' >"$SECURE"
+expect_err "unparseable masks file refused" "cannot parse" -c
+reset; printf '%s' "$GOOD_SETTINGS" >"$WORK/h/.claude/settings.json"; printf '{}' >"$SECURE"
+expect_ok "masks in user settings still count" " ok setup valid: TEST_USER,TEST_PASS" -c
+reset; printf '%s' '{"sandbox":{"network":{"tlsTerminate":{}},"credentials":{"envVars":[
+  {"name":"TEST_USER","mode":"mask","injectHosts":["httpbin.org"]}]}}}' >"$WORK/h/.claude/settings.json"
+printf '%s' '{"sandbox":{"credentials":{"envVars":[
+  {"name":"TEST_PASS","mode":"mask","injectHosts":["httpbin.org"]}]}}}' >"$SECURE"
+expect_ok "masks and tlsTerminate merge across both files" " ok setup valid: TEST_USER,TEST_PASS" -c
+reset; printf '%s' '{"sandbox":{"network":{"tlsTerminate":{}}}}' >"$WORK/h/.claude/settings.json"
+printf '%s' '{"sandbox":{"credentials":{"envVars":[
+  {"name":"TEST_USER","mode":"mask","injectHosts":["httpbin.org"]}]}}}' >"$SECURE"
+expect_err "secret masked in neither file refused" "TEST_PASS has no mask entry with injectHosts" -c
 
 # Token file
 reset; chmod 644 "$WORK/h/.config/op/claude-sa-token"

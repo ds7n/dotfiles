@@ -165,7 +165,6 @@
       "Bash(docker compose restart:*)",
       "Bash(docker pull:*)",
       "Bash(docker run:*)",
-      "Bash(docker compose run:*)",
       "Bash(cargo test:*)",
       "Bash(cargo build:*)",
       "Bash(cargo run:*)",
@@ -231,7 +230,14 @@
       "Bash(docker system prune:*)",
       "Bash(docker volume prune:*)",
       "Bash(docker image prune:*)",
-      "Bash(docker rm -f:*)"
+      "Bash(docker rm -f:*)",
+      "Read(~/.config/op/**)",
+      "Edit(~/.config/op/**)",
+      "Write(~/.config/op/**)",
+      "Edit(~/.config/claude/**)",
+      "Write(~/.config/claude/**)",
+      "Edit(~/proj/dotfiles/home/.local/bin/**)",
+      "Write(~/proj/dotfiles/home/.local/bin/**)"
     ],
     "ask": [
       "Bash(git push:*)",
@@ -248,7 +254,9 @@
       "Bash(ansible-playbook*)",
       "Bash(fly deploy*)",
       "Bash(vercel*)",
-      "Bash(wrangler deploy*)"
+      "Bash(wrangler deploy*)",
+      "Bash(docker compose run:*)",
+      "Bash(docker compose exec:*)"
     ],
     "defaultMode": "auto",
     "disableBypassPermissionsMode": "disable"
@@ -329,7 +337,8 @@
     "network": {
       "allowedDomains": [
         "*"
-      ]
+      ],
+      "tlsTerminate": {}
     },
     "filesystem": {
       "allowWrite": [
@@ -356,7 +365,10 @@
         "~/.gitconfig-delta",
         "~/.config/git",
         "~/.config/autostart",
-        "~/.config/environment.d"
+        "~/.config/environment.d",
+        "~/.config/op",
+        "~/.config/claude",
+        "~/proj/dotfiles/home/.local/bin"
       ],
       "denyRead": [
         "~/.aws",
@@ -367,7 +379,8 @@
         "~/.pypirc",
         "~/.git-credentials",
         "~/docker",
-        "~/nut-monitoring"
+        "~/nut-monitoring",
+        "~/.config/op"
       ]
     },
     "excludedCommands": [
@@ -377,10 +390,11 @@
       "git clone *",
       "git ls-remote *",
       "docker compose *",
-      "gh *",
-      "ssh *",
-      "scp *"
-    ]
+      "ssh *"
+    ],
+    "credentials": {
+      "allowPlaintextInject": true
+    }
   },
   "feedbackDrafts": "off",
   "spinnerTipsEnabled": false,
