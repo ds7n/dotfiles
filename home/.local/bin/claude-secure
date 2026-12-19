@@ -1,143 +1,273 @@
 #!/usr/bin/env bash
 # Start Claude Code with secrets from a 1Password service account.
 #
+# Every launch reads one vault and builds the secret list from it:
+#   - each filled-in field of an item becomes ITEM_FIELD (upper case, other
+#     characters turned into _), e.g. github/credential -> GITHUB_CREDENTIAL
+#   - fields named url and notes are settings, not secrets
+#
+# Where each item's secrets may go lives in a local map (CLAUDE_SECURE_KEYS):
+#   {"github": {"hosts": ["api.github.com"], "env": ["GH_TOKEN"]}, ...}
+#   - hosts: where the sandbox proxy may send the real value; [] means the
+#     item is disabled and never exposed
+#   - env: extra names for tools that insist on one: `GH_TOKEN`, or
+#     `NAME:field` when the item has several secret fields
+# A launch in a terminal asks about vault items the map does not know yet
+# (hosts pre-filled from the item's URL) and saves the answers; without a
+# terminal new items are skipped. --setup asks about every item again.
+#
 # Real values live only in the Claude Code process. Sandboxed commands see a
-# placeholder; the sandbox proxy swaps in the real value on HTTPS requests to
-# the hosts named in each `sandbox.credentials.envVars` mask entry.
-#
-# Masks live in an untracked settings file (passed to claude with --settings) so
-# that host names and LAN addresses stay out of the shared dotfiles. Refuses to
-# start if any secret lacks a mask entry with injectHosts, since an unmasked
-# secret would reach sandboxed commands in plaintext.
-#
-# Before launching, every reference is resolved once. A secret that will not
-# resolve (deleted item, typo, no vault access) is skipped with a warning and
-# Claude starts with the rest; if 1Password itself is unreachable, Claude starts
-# with no secrets. --check reports the same problems and exits non-zero.
+# placeholder; the proxy swaps in the real value on HTTPS requests to the hosts.
+# Mask entries are generated into a settings file passed with --settings, on top
+# of the static settings file (which must enable sandbox.network.tlsTerminate).
+# Problems with an item are reported and that item is skipped; if 1Password is
+# unreachable Claude starts with no secrets. --check lists everything and exits
+# non-zero on any problem.
 set -euo pipefail
 
-ENV_FILE="${CLAUDE_SECURE_ENV:-$HOME/.config/claude/secrets.env}"
+VAULT="${CLAUDE_SECURE_VAULT:-dev}"
 TOKEN_FILE="${CLAUDE_SECURE_TOKEN:-$HOME/.config/op/claude-sa-token}"
 SECURE_SETTINGS="${CLAUDE_SECURE_SETTINGS:-$HOME/.config/claude/secure-settings.json}"
+KEYS="${CLAUDE_SECURE_KEYS:-$HOME/.config/claude/secure-keys.json}"
+GENERATED="${XDG_CACHE_HOME:-$HOME/.cache}/claude-secure/settings.json"
 SETTINGS="$HOME/.claude/settings.json"
 
-if [[ -t 2 ]]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; N=$'\e[0m'; else G=; Y=; R=; N=; fi
+if [[ -t 2 ]]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; N=$'\e[0m'; else G=; Y=; R=; B=; N=; fi
 ok()   { printf '%s ok%s %s\n' "$G" "$N" "$1" >&2; }
 warn() { printf '%swarning:%s %s\n' "$Y" "$N" "$1" >&2; }
 die()  { printf '%serror:%s %s\n' "$R" "$N" "$1" >&2; exit 1; }
 
 usage() {
     cat <<USAGE
-Usage: $(basename "$0") [-c] [-h] [--] [claude args...]
-  -c, --check   Validate the setup and exit without starting Claude
+Usage: $(basename "$0") [-c | -s | -h] [--] [claude args...]
+  -c, --check   List the secrets the vault provides, report problems, exit
+  -s, --setup   Ask again where every item's secrets may go, save, exit
   -h, --help    Show this help (use -- -h for claude's own help)
 
-Files:
-  secrets   $ENV_FILE   (NAME=op://vault/item/field lines only)
-  token     $TOKEN_FILE   (mode 600)
-  masks     $SECURE_SETTINGS   (passed to claude with --settings)
+Vault:     $VAULT   (CLAUDE_SECURE_VAULT)
+Token:     $TOKEN_FILE   (mode 600)
+Settings:  $SECURE_SETTINGS   (static; masks are generated)
+Map:       $KEYS   (item -> hosts, env names; filled in by prompts)
+
+Each filled-in field of an item becomes ITEM_FIELD, e.g. github/credential ->
+GITHUB_CREDENTIAL. A new item is asked about at the next launch in a terminal;
+an item with no hosts is disabled and never exposed.
 USAGE
 }
 
-SECRETS=()    # names, in file order
-REFS=()       # op:// reference for each name, same index
-RESOLVED=()   # NAME=op://... for each secret that resolved
+# Turn the `op item get` stream (on stdin) into [{title, url, secrets: [{label, name, ref}]}].
+# Only names, references and the URL's host come out; secret values never leave jq.
+read -r -d '' JQ_ITEMS <<'JQ' || true
+def norm: ascii_upcase | gsub("[^A-Z0-9]+"; "_") | gsub("^_+|_+$"; "");
+def host: sub("^[A-Za-z][A-Za-z0-9+.-]*://"; "") | sub("[/?#].*$"; "") | sub("^[^@]*@"; "") | sub(":[0-9]+$"; "");
+def reserved: ["url", "notes", "notesplain"];
+[ .[] | . as $it | ($it.fields // []) as $f
+  | { title: $it.title,
+      url: (([$f[] | select((.label // "" | ascii_downcase) == "url") | .value // ""]
+             + [($it.urls // [])[] | .href // ""]) | map(select(. != "")) | first // "" | host),
+      secrets: [ $f[] | select((.value // "") != "")
+                      | select((.label // "" | ascii_downcase) as $l | reserved | index($l) | not)
+                      | {label, name: (($it.title | norm) + "_" + (.label | norm)),
+                         ref: "op://\($it.vault.id)/\($it.id)/\(.id)"} ] }
+  | select(.secrets | length > 0) ]
+JQ
 
-# Fill SECRETS/REFS from the env file, rejecting anything but op:// references.
-# Runs in the main shell (never a subshell) so that die stops the launch.
-_load_secret_names() {
-    local line name value n=0
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        n=$((n + 1))
-        [[ -z "${line//[[:space:]]/}" || "$line" =~ ^[[:space:]]*# ]] && continue
-        [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || die "$ENV_FILE:$n: expected NAME=op://..."
-        name="${BASH_REMATCH[1]}"; value="${BASH_REMATCH[2]}"
-        [[ "$value" == op://* ]] || die "$ENV_FILE:$n: $name is not an op:// reference (no plaintext secrets here)"
-        SECRETS+=("$name"); REFS+=("$value")
-    done < "$ENV_FILE"
-}
+# Combine the items (on stdin) with the map ($map) into
+# {vars: [{name, ref, hosts, item}], disabled: [title], warnings: [...]}.
+# $fetched is false when the vault could not be read (so nothing counts as deleted).
+read -r -d '' JQ_PLAN <<'JQ' || true
+. as $items
+| [ $items[] | . as $it | $map[$it.title] as $m | $it.secrets as $sec
+    | if $m == null then {warn: "\($it.title): new item, not set up yet: run claude-secure -s"}
+      elif ($m.hosts // [] | length) == 0 then {disabled: $it.title}
+      else
+        ($sec[] | {name, ref, hosts: $m.hosts, item: $it.title}),
+        (($m.env // [])[] | ((capture("^(?<n>[^:]+):(?<l>.+)$")) // {n: ., l: null}) as $a
+          | ($a.l // (if ($sec | length) == 1 then $sec[0].label else null end)) as $lab
+          | if $lab == null then
+              {warn: "\($it.title): env alias \($a.n) must name its field (\($a.n):field) because the item has several"}
+            else ([$sec[] | select((.label | ascii_downcase) == ($lab | ascii_downcase))] | first) as $s
+              | if $s == null then {warn: "\($it.title): env alias \($a.n) names unknown field \($lab)"}
+                else {name: $a.n, ref: $s.ref, hosts: $m.hosts, item: $it.title} end
+            end)
+      end ] as $all
+| [$all[] | select(.warn) | .warn] as $w_items
+| [select($fetched) | $map | keys[] | select(. as $k | $items | map(.title) | index($k) | not)
+       | "\(.): in the map but not in the vault: run claude-secure -s to remove it"] as $w_stale
+| [$all[] | select(.name) | select(.name | test("^[A-Z_][A-Z0-9_]*$") | not)
+       | "\(.item): \(.name) is not a valid variable name, so it is skipped"] as $w_names
+| [$all[] | select(.name) | select(.name | test("^[A-Z_][A-Z0-9_]*$"))] as $valid
+| (reduce $valid[] as $v ({seen: {}, out: [], dup: []};
+     if .seen[$v.name] then .dup += ["\($v.item): \($v.name) is already defined by \(.seen[$v.name]), so it is skipped"]
+     else .seen[$v.name] = $v.item | .out += [$v] end)) as $r
+| {vars: $r.out, disabled: [$all[] | select(.disabled) | .disabled],
+   warnings: ($w_items + $w_stale + $w_names + $r.dup)}
+JQ
 
-# Strip op's "[ERROR] 2026/01/02 03:04:05 " prefix and keep the first line.
 _op_msg() { sed -E '1!d; s/^\[ERROR\] [0-9/]+ [0-9:]+ //' "$1"; }
-
-# Resolve each reference once (the value goes to /dev/null) and fill RESOLVED
-# with the ones that work. Returns 1 if anything failed.
-_resolve() {
-    local token err i failed=0
-    token="$(<"$TOKEN_FILE")"
-    err="$(mktemp)"
-    if ! OP_SERVICE_ACCOUNT_TOKEN="$token" op whoami >/dev/null 2>"$err"; then
-        warn "1Password unavailable: $(_op_msg "$err")"
-        warn "check the token in $TOKEN_FILE and your network"
-        rm -f -- "$err"
-        return 1
-    fi
-    for i in "${!SECRETS[@]}"; do
-        if OP_SERVICE_ACCOUNT_TOKEN="$token" op read --no-newline "${REFS[$i]}" >/dev/null 2>"$err"; then
-            RESOLVED+=("${SECRETS[$i]}=${REFS[$i]}")
-        else
-            warn "${SECRETS[$i]} (${REFS[$i]}): $(_op_msg "$err")"
-            failed=1
-        fi
-    done
-    rm -f -- "$err"
-    if (( failed )); then warn "fix or remove the reference(s) above in $ENV_FILE"; fi
-    return "$failed"
-}
-
-# Fail unless every secret has a mask entry with at least one injectHost. Claude
-# Code merges envVars across the user settings and the --settings file, so a
-# mask in either one counts.
-_check_masks() {
-    local name masked
-    masked="$(jq -rs 'map(.sandbox.credentials.envVars // []) | add
-        | map(select(.mode == "mask" and ((.injectHosts // []) | length) > 0)) | .[].name' \
-        "$SETTINGS" "$SECURE_SETTINGS")" || die "cannot parse $SETTINGS or $SECURE_SETTINGS as JSON"
-    for name in "${SECRETS[@]}"; do
-        grep -qxF "$name" <<<"$masked" \
-            || die "$name has no mask entry with injectHosts in $SECURE_SETTINGS; refusing to expose it"
-    done
-    [[ "$(jq -rs 'any(.[]; .sandbox.network.tlsTerminate != null)' "$SETTINGS" "$SECURE_SETTINGS")" == true ]] \
-        || die "sandbox.network.tlsTerminate is not set; masks would not be substituted"
-}
 
 _preflight() {
     command -v op >/dev/null || die "op (1Password CLI) not found: mise install"
     command -v jq >/dev/null || die "jq not found: mise install"
     command -v claude >/dev/null || die "claude not found"
-    [[ -f "$ENV_FILE" ]] || die "missing $ENV_FILE"
     [[ -f "$TOKEN_FILE" ]] || die "missing $TOKEN_FILE"
     [[ "$(stat -c %a "$TOKEN_FILE" 2>/dev/null || stat -f %Lp "$TOKEN_FILE")" == 600 ]] \
         || die "$TOKEN_FILE must be mode 600: chmod 600 $TOKEN_FILE"
     [[ -f "$SETTINGS" ]] || die "missing $SETTINGS"
     [[ -f "$SECURE_SETTINGS" ]] || die "missing $SECURE_SETTINGS"
-    _load_secret_names
-    (( ${#SECRETS[@]} > 0 )) || die "no secrets listed in $ENV_FILE"
-    _check_masks
+    [[ "$(jq -rs 'any(.[]; .sandbox.network.tlsTerminate != null)' "$SETTINGS" "$SECURE_SETTINGS" 2>/dev/null)" == true ]] \
+        || die "sandbox.network.tlsTerminate is not set (or $SETTINGS / $SECURE_SETTINGS is not valid JSON); masks would not be substituted"
+    [[ -f "$KEYS" ]] || return 0
+    jq -e 'type == "object" and all(.[]; type == "object"
+            and (.hosts // [] | type == "array" and all(.[]; type == "string"))
+            and (.env // [] | type == "array" and all(.[]; type == "string")))' "$KEYS" >/dev/null 2>&1 \
+        || die "$KEYS must map item titles to {\"hosts\": [...], \"env\": [...]}"
 }
 
-CHECK=0
+# Read the vault into ITEMS. Returns 1 (with a warning) if 1Password can't be used.
+ITEMS='[]'
+_fetch() {
+    local err token
+    token="$(<"$TOKEN_FILE")"
+    err="$(mktemp)"
+    if ! OP_SERVICE_ACCOUNT_TOKEN="$token" op whoami >/dev/null 2>"$err"; then
+        warn "1Password unavailable: $(_op_msg "$err")"
+        warn "check the token in $TOKEN_FILE and your network"
+        rm -f -- "$err"; return 1
+    fi
+    if ! ITEMS="$(OP_SERVICE_ACCOUNT_TOKEN="$token" op item list --vault "$VAULT" --format json 2>"$err" \
+            | OP_SERVICE_ACCOUNT_TOKEN="$token" op item get - --format json 2>>"$err" \
+            | jq -s "$JQ_ITEMS")"; then
+        warn "cannot read vault $VAULT: $(_op_msg "$err")"
+        ITEMS='[]'
+        rm -f -- "$err"; return 1
+    fi
+    rm -f -- "$err"
+}
+
+_valid_hosts() {  # comma-separated host names or IPs
+    local h list
+    [[ -n "$1" ]] || return 0   # (an empty array trips set -u on bash 3.2)
+    IFS=',' read -r -a list <<<"$1"
+    for h in "${list[@]}"; do
+        h="${h// /}"
+        [[ -z "$h" || "$h" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+    done
+}
+_valid_env() {  # comma-separated NAME or NAME:field
+    local e list
+    [[ -n "$1" ]] || return 0
+    IFS=',' read -r -a list <<<"$1"
+    for e in "${list[@]}"; do
+        e="${e// /}"
+        [[ -z "$e" || "$e" =~ ^[A-Z_][A-Z0-9_]*(:.+)?$ ]] || return 1
+    done
+}
+
+# _ask PROMPT DEFAULT VALIDATOR: prints the answer. Enter keeps the default, - clears it.
+_ask() {
+    local ans
+    while :; do
+        printf '  %s [%s]: ' "$1" "$2" >&2
+        IFS= read -r ans || die "input ended before setup was finished; nothing saved"
+        ans="${ans// /}"
+        [[ -z "$ans" ]] && ans="$2"
+        [[ "$ans" == - ]] && ans=
+        if "$3" "$ans"; then printf '%s' "$ans"; return 0; fi
+        warn "not valid: $ans"
+    done
+}
+
+# Ask where items' secrets may go and update MAP. $1: new (only items MAP lacks)
+# or all (every vault item; map entries for items no longer in the vault are dropped).
+MAP='{}'
+_prompt() {
+    local mode="$1" title names url known def_h def_e hosts env next
+    if [[ "$mode" == all ]]; then next='{}'; else next="$MAP"; fi
+    while IFS=$'\t' read -r title names url <&3; do
+        known="$(jq -r --arg t "$title" 'has($t)' <<<"$MAP")"
+        [[ "$mode" == new && "$known" == true ]] && continue
+        if [[ "$known" == true ]]; then
+            def_h="$(jq -r --arg t "$title" '.[$t].hosts // [] | join(",")' <<<"$MAP")"
+        else
+            def_h="$url"
+        fi
+        def_e="$(jq -r --arg t "$title" '.[$t].env // [] | join(",")' <<<"$MAP")"
+        printf '\n%s%s%s  (%s)\n' "$B" "$title" "$N" "$names" >&2
+        hosts="$(_ask "hosts it may be sent to, comma-separated, - for none" "$def_h" _valid_hosts)"
+        env="$def_e"
+        [[ -n "$hosts" ]] && env="$(_ask "extra env names (GH_TOKEN, or NAME:field), - for none" "$def_e" _valid_env)"
+        next="$(jq --arg t "$title" --arg h "$hosts" --arg e "$env" \
+            'def csv: split(",") | map(select(length > 0)); .[$t] = {hosts: ($h | csv), env: ($e | csv)}' <<<"$next")"
+    done 3< <(jq -r '.[] | [.title, ([.secrets[].name] | join(",")), .url] | @tsv' <<<"$ITEMS")
+    [[ "$next" != "$MAP" ]] || return 0
+    MAP="$next"
+    mkdir -p "$(dirname "$KEYS")"
+    local tmp
+    tmp="$(mktemp "$KEYS.XXXXXX")"
+    jq -S . <<<"$MAP" >"$tmp" && mv -f -- "$tmp" "$KEYS"
+    ok "saved $KEYS"
+}
+
+# Write the static settings plus one mask entry per secret to $GENERATED.
+_write_settings() {
+    mkdir -p "$(dirname "$GENERATED")"
+    (umask 077; jq --argjson plan "$PLAN" \
+        '.sandbox.credentials.envVars = [$plan.vars[] | {name, mode: "mask", injectHosts: .hosts}]' \
+        "$SECURE_SETTINGS" >"$GENERATED")
+}
+
+MODE=launch
 case "${1:-}" in
     -h|--help)  usage; exit 0 ;;
-    -c|--check) CHECK=1; shift ;;
+    -c|--check) MODE=check; shift ;;
+    -s|--setup) MODE=setup; shift ;;
     --)         shift ;;
 esac
 
 _preflight
+[[ -f "$KEYS" ]] && MAP="$(jq -c . "$KEYS")"
+problems=0
+fetched=true
+if ! _fetch; then
+    problems=1; fetched=false
+    [[ "$MODE" != setup ]] || die "cannot set up without the vault"
+fi
 
-if (( CHECK )); then
-    _resolve || die "setup has problems (see warnings above)"
-    ok "setup valid: $(IFS=,; echo "${SECRETS[*]}")"
+if [[ "$MODE" == setup ]]; then
+    _prompt all
+    exit 0
+fi
+if [[ "$MODE" == launch && -t 0 && -t 2 ]]; then
+    _prompt new
+fi
+
+PLAN="$(jq --argjson map "$MAP" --argjson fetched "$fetched" "$JQ_PLAN" <<<"$ITEMS")"
+while IFS= read -r w; do warn "$w"; problems=1; done < <(jq -r '.warnings[]' <<<"$PLAN")
+
+if [[ "$MODE" == check ]]; then
+    jq -r '.vars[] | "  \(.name)  ->  \(.hosts | join(","))  (\(.item))"' <<<"$PLAN" >&2
+    jq -r '.disabled[] | "  \(.): disabled (no hosts)"' <<<"$PLAN" >&2
+    # Prove each reference resolves (values go to /dev/null).
+    token="$(<"$TOKEN_FILE")"
+    while IFS=$'\t' read -r name ref; do
+        OP_SERVICE_ACCOUNT_TOKEN="$token" op read --no-newline "$ref" >/dev/null 2>&1 \
+            || { warn "$name ($ref) does not resolve"; problems=1; }
+    done < <(jq -r '.vars[] | "\(.name)\t\(.ref)"' <<<"$PLAN")
+    (( problems == 0 )) || die "setup has problems (see warnings above)"
+    ok "setup valid: $(jq -r '.vars | length' <<<"$PLAN") secrets from vault $VAULT"
     exit 0
 fi
 
-_resolve || true
-if (( ${#RESOLVED[@]} == 0 )); then
+_write_settings
+ASSIGN=()   # NAME=op://... (a while loop, not mapfile, so macOS bash 3.2 works)
+while IFS= read -r a; do ASSIGN+=("$a"); done < <(jq -r '.vars[] | "\(.name)=\(.ref)"' <<<"$PLAN")
+if (( ${#ASSIGN[@]} == 0 )); then
     warn "starting Claude with no secrets"
-    exec claude --settings "$SECURE_SETTINGS" "$@"
+    exec claude --settings "$GENERATED" "$@"
 fi
-ok "secrets: $(printf '%s\n' "${RESOLVED[@]%%=*}" | paste -sd, -)"
+ok "secrets: $(jq -r '[.vars[].name] | join(",")' <<<"$PLAN")"
 
-# op run resolves op:// references found in its environment; claude never sees the token.
-exec env OP_SERVICE_ACCOUNT_TOKEN="$(<"$TOKEN_FILE")" "${RESOLVED[@]}" \
-    op run --no-masking -- env -u OP_SERVICE_ACCOUNT_TOKEN claude --settings "$SECURE_SETTINGS" "$@"
+# op run resolves the op:// references in its environment; claude never sees the token.
+exec env OP_SERVICE_ACCOUNT_TOKEN="$(<"$TOKEN_FILE")" "${ASSIGN[@]}" \
+    op run --no-masking -- env -u OP_SERVICE_ACCOUNT_TOKEN claude --settings "$GENERATED" "$@"

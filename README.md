@@ -40,18 +40,33 @@ Files in `~` are links into this repo, so editing `~/.bashrc` edits
 
 Starts Claude Code with secrets from a 1Password service account. Sandboxed
 commands see a placeholder; the sandbox proxy swaps in the real value only on
-HTTPS requests to the hosts you list.
+HTTPS requests to the hosts you allow. Each launch reads the vault, so adding a
+key means adding an item in 1Password and restarting.
 
-1. Put a read-only service account token in `~/.config/op/claude-sa-token` (mode 600).
-2. List references in `~/.config/claude/secrets.env`: `NAME=op://vault/item/field`.
-3. Give each name a mask entry in `~/.claude/settings.json` under
-   `sandbox.credentials.envVars` with `injectHosts`, and set `sandbox.network.tlsTerminate`.
-4. Run `claude-secure -c` to check, then `claude-secure` to start.
+Setup, once per machine:
+1. Put a read-only service account token for the vault in
+   `~/.config/op/claude-sa-token` (mode 600).
+2. Enable TLS termination in `~/.config/claude/secure-settings.json`:
+   `{"sandbox": {"network": {"tlsTerminate": {}}}}`.
+3. Run `claude-secure -s` and answer for each item in the vault (`dev`, or set
+   `CLAUDE_SECURE_VAULT`).
 
-It refuses to start if any secret lacks a mask. A reference that won't resolve
-(deleted item, typo, no vault access) is skipped with a warning, and Claude
-starts with the remaining secrets, or none if 1Password is unreachable.
-`claude-secure -c` reports the same problems and exits non-zero.
+Every filled-in field of an item is a secret, exported as `ITEM_FIELD`:
+`github` / `credential` becomes `GITHUB_CREDENTIAL` (`url` and `notes` are not
+secrets). For each item you're asked:
+
+| Question | Answer |
+|---|---|
+| hosts | where the real value may be sent, comma-separated: `api.github.com,github.com`. Defaults to the item's URL host; `-` disables the item |
+| extra env names | names tools need: `GH_TOKEN`, or `NAME:field` if the item has several secrets |
+
+Answers are saved in `~/.config/claude/secure-keys.json` (item title to
+`{"hosts": [...], "env": [...]}`). A launch in a terminal asks only about items
+it hasn't seen; without a terminal, new items are skipped. `claude-secure -s`
+asks about every item again. A disabled item, a bad alias or a name clash is
+never exposed; if 1Password is unreachable Claude starts with no secrets.
+`claude-secure -c` lists every secret with its hosts and exits non-zero on any
+problem.
 Tests: `tests/claude-secure.sh`.
 
 ## Layout
