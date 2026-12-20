@@ -123,18 +123,22 @@ expect_gen() {
 }
 
 # --- Naming
-reset; expect_ok "field becomes ITEM_FIELD" "CLAUDE_ENV GITHUB_CREDENTIAL=op://v1/i1/credential"
+reset; expect_ok "credential field becomes ITEM_TOKEN" "CLAUDE_ENV GITHUB_TOKEN=op://v1/i1/credential"
 reset; expect_ok "env alias gets the same reference" "CLAUDE_ENV GH_TOKEN=op://v1/i1/credential"
 reset; expect_ok "every filled field of an item is exported" "CLAUDE_ENV ROUTER1_USERNAME=op://v1/i2/username"
-reset; expect_ok "second field of the same item" "CLAUDE_ENV ROUTER1_CREDENTIAL=op://v1/i2/credential"
+reset; expect_ok "second field of the same item" "CLAUDE_ENV ROUTER1_TOKEN=op://v1/i2/credential"
 reset; expect_ok "alias NAME:field picks that field" "CLAUDE_ENV ROUTER_KEY=op://v1/i2/username"
+reset; with_items "$(item i13 mixed "[$(f c Credential SECRETVALUE)]")"; with_map '. + {mixed: {hosts: ["x.example"]}}'
+expect_ok "credential matched in any case" "CLAUDE_ENV MIXED_TOKEN=op://v1/i13/c"
+reset; with_items "$(item i14 both "[$(f c credential SECRETVALUE),$(f t token SECRETVALUE)]")"; with_map '. + {both: {hosts: ["x.example"]}}'
+expect_ok "credential and token fields in one item clash" "warning: both: BOTH_TOKEN is already defined by both, so it is skipped"
 reset; expect_ok "custom field label is used as-is" "CLAUDE_ENV PYPI_GRAPHDBLITE=op://v1/i3/g"
 reset; expect_no "url field not exported" "GITHUB_URL"
 reset; expect_no "empty fields not exported" "GITHUB_USERNAME"
 reset; expect_no "item with only settings fields exports nothing" "URLONLY"
 reset; expect_no "item with only settings fields is not asked about" "urlonly" -c
 reset; with_items "$(item i5 'my api-key' "[$(f c credential SECRETVALUE)]")"; with_map '. + {"my api-key": {hosts: ["x.example"]}}'
-expect_ok "title punctuation becomes _" "CLAUDE_ENV MY_API_KEY_CREDENTIAL=op://v1/i5/c"
+expect_ok "title punctuation becomes _" "CLAUDE_ENV MY_API_KEY_TOKEN=op://v1/i5/c"
 
 # --- Launch
 reset; expect_ok "token goes to op" "OP_TOKEN=fake-sa-token"
@@ -142,14 +146,14 @@ reset; expect_ok "claude never receives the token" "CLAUDE_TOKEN=unset"
 reset; expect_ok "op run with no-masking, generated settings, args passed through" \
     "OP_ARGS=run --no-masking -- env -u OP_SERVICE_ACCOUNT_TOKEN claude --settings $GEN --resume x" --resume x
 reset; expect_ok "launch lists the secrets" \
-    " ok secrets: GITHUB_CREDENTIAL,GH_TOKEN,ROUTER1_USERNAME,ROUTER1_CREDENTIAL,ROUTER_KEY,PYPI_GRAPHDBLITE"
+    " ok secrets: GITHUB_TOKEN,GH_TOKEN,ROUTER1_USERNAME,ROUTER1_TOKEN,ROUTER_KEY,PYPI_GRAPHDBLITE"
 reset; expect_no "secret values never printed" "SECRETVALUE"
 reset; expect_ok "help shows usage" "  -s, --setup   Ask again where every item's secrets may go, save, exit" -h
 
 # --- Generated masks
 reset; expect_gen "mask per secret with its item's hosts" \
-    '.sandbox.credentials.envVars[] | select(.name=="GITHUB_CREDENTIAL")' \
-    '{"name":"GITHUB_CREDENTIAL","mode":"mask","injectHosts":["api.github.com","github.com"]}'
+    '.sandbox.credentials.envVars[] | select(.name=="GITHUB_TOKEN")' \
+    '{"name":"GITHUB_TOKEN","mode":"mask","injectHosts":["api.github.com","github.com"]}'
 reset; expect_gen "alias masked with the same hosts" \
     '.sandbox.credentials.envVars[] | select(.name=="GH_TOKEN") | .injectHosts' '["api.github.com","github.com"]'
 reset; expect_gen "every exported name has a mask" '[.sandbox.credentials.envVars[].name] | length' '6'
@@ -163,7 +167,7 @@ if [[ "$(stat -c %a "$GEN")" == 600 ]]; then pass "generated settings are mode 6
 reset; with_items "$(item i6 fresh "[$(f c credential SECRETVALUE)]")"
 expect_ok "new item warned when not in a terminal" "warning: fresh: new item, not set up yet: run claude-secure -s"
 reset; with_items "$(item i6 fresh "[$(f c credential SECRETVALUE)]")"
-expect_no "new item not exported" "FRESH_CREDENTIAL="
+expect_no "new item not exported" "FRESH_TOKEN="
 reset; with_items "$(item i6 fresh "[$(f c credential SECRETVALUE)]")"; cp "$KEYS" "$WORK/before"
 if run && cmp -s "$KEYS" "$WORK/before"; then pass "no prompt and no map change without a terminal"; else fail "no prompt and no map change without a terminal"; fi
 reset; with_map '.router1.hosts = []'
@@ -191,7 +195,7 @@ expect_ok "name collision warned" "warning: other: GH_TOKEN is already defined b
 reset; with_items "$(item i9 other "[$(f c credential SECRETVALUE)]")"; with_map '. + {other: {hosts: ["x.example"], env: ["GH_TOKEN"]}}'
 expect_ok "first definition wins a collision" "CLAUDE_ENV GH_TOKEN=op://v1/i1/credential"
 reset; with_items "$(item i10 1pass "[$(f c credential SECRETVALUE)]")"; with_map '. + {"1pass": {hosts: ["x.example"]}}'
-expect_ok "name starting with a digit warned" "warning: 1pass: 1PASS_CREDENTIAL is not a valid variable name, so it is skipped"
+expect_ok "name starting with a digit warned" "warning: 1pass: 1PASS_TOKEN is not a valid variable name, so it is skipped"
 reset; with_items "$(item i11 lower "[$(f c credential SECRETVALUE)]")"; with_map '. + {lower: {hosts: ["x.example"], env: ["bad-name"]}}'
 expect_ok "invalid alias warned" "warning: lower: bad-name is not a valid variable name, so it is skipped"
 
@@ -237,15 +241,15 @@ if ! feed '' -s && grep -qF "cannot set up without the vault" <(clean); then
 # --- Launch in a terminal asks about new items only
 if command -v script >/dev/null && grep -q util-linux <<<"$(script --version 2>/dev/null)"; then
     reset; with_items "$(item i6 fresh "[$(f c credential SECRETVALUE)]")"
-    if tty $'fresh.example\nFRESH_TOKEN\n' && map_is .fresh '{"env":["FRESH_TOKEN"],"hosts":["fresh.example"]}' \
-        && grep -qxF "CLAUDE_ENV FRESH_TOKEN=op://v1/i6/c" <(clean); then
+    if tty $'fresh.example\nFRESH_KEY\n' && map_is .fresh '{"env":["FRESH_KEY"],"hosts":["fresh.example"]}' \
+        && grep -qxF "CLAUDE_ENV FRESH_KEY=op://v1/i6/c" <(clean); then
         pass "terminal launch: new item asked, saved and exported"
     else fail "terminal launch: new item asked, saved and exported"; fi
     reset; with_items "$(item i6 fresh "[$(f c credential SECRETVALUE)]")"
     if tty $'fresh.example\n\n' && ! grep -qF "github" <(clean | grep -v '^ ok secrets'); then
         pass "terminal launch: known items not asked"; else fail "terminal launch: known items not asked"; fi
     reset; with_items "$(item i6 fresh "[$(f c credential SECRETVALUE)]")"
-    if tty $'-\n' && map_is .fresh '{"env":[],"hosts":[]}' && ! grep -qF "FRESH_CREDENTIAL=" <(clean); then
+    if tty $'-\n' && map_is .fresh '{"env":[],"hosts":[]}' && ! grep -qF "FRESH_TOKEN=" <(clean); then
         pass "terminal launch: declined item saved as disabled"; else fail "terminal launch: declined item saved as disabled"; fi
     reset; cp "$KEYS" "$WORK/before"
     if tty '' && cmp -s "$KEYS" "$WORK/before" && ! grep -qF "saved" <(clean); then
@@ -267,7 +271,7 @@ reset; echo "network unreachable" >"$WORK/whoami-fail"
 expect_gen "1Password down: no masks generated" '.sandbox.credentials.envVars' '[]'
 
 # --- Check mode
-reset; expect_ok "check lists a secret with hosts and item" "  GITHUB_CREDENTIAL  ->  api.github.com,github.com  (github)" -c
+reset; expect_ok "check lists a secret with hosts and item" "  GITHUB_TOKEN  ->  api.github.com,github.com  (github)" -c
 reset; expect_ok "check reports the total" " ok setup valid: 6 secrets from vault dev" -c
 reset; expect_no "check does not launch" "CLAUDE_ARGS" -c
 reset; with_items "$(item i6 fresh "[$(f c credential SECRETVALUE)]")"

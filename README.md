@@ -52,8 +52,9 @@ Setup, once per machine:
    `CLAUDE_SECURE_VAULT`).
 
 Every filled-in field of an item is a secret, exported as `ITEM_FIELD`:
-`github` / `credential` becomes `GITHUB_CREDENTIAL` (`url` and `notes` are not
-secrets). For each item you're asked:
+`pypi` / `graphdblite` becomes `PYPI_GRAPHDBLITE`. The `credential` field of
+an API Credential item is named `TOKEN`: `github` becomes `GITHUB_TOKEN`
+(`url` and `notes` are not secrets). For each item you're asked:
 
 | Question | Answer |
 |---|---|
