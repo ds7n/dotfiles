@@ -233,11 +233,8 @@
       "Bash(docker rm -f:*)",
       "Read(~/.config/op/**)",
       "Edit(~/.config/op/**)",
-      "Write(~/.config/op/**)",
       "Edit(~/.config/claude/**)",
-      "Write(~/.config/claude/**)",
-      "Edit(~/proj/dotfiles/home/.local/bin/**)",
-      "Write(~/proj/dotfiles/home/.local/bin/**)"
+      "Edit(~/proj/dotfiles/home/.local/bin/**)"
     ],
     "ask": [
       "Bash(git push:*)",
