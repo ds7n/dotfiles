@@ -24,3 +24,7 @@ command -v starship >/dev/null && eval "$(starship init bash)"
 
 # Per-machine extras (untracked)
 [ -f "$HOME/.shell.local" ] && . "$HOME/.shell.local"
+#eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+[ -x "$HOME/.homebrew/bin/brew" ] && eval "$("$HOME/.homebrew/bin/brew" shellenv)"
+
+glow() { command glow -w "$(tput cols)" "$@"; }
