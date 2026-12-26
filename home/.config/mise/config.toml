@@ -19,7 +19,7 @@ difftastic = "latest"
 betterleaks = "latest"                  # used by the global pre-commit hook
 
 # Secrets
-op = "latest"                           # 1Password CLI, used by claude-secure
+op = "latest"                           # 1Password CLI, used by cred-steward
 
 # Prompt
 starship = "latest"
