@@ -398,7 +398,6 @@
         "~/.config/environment.d",
         "~/.config/op",
         "~/.config/claude",
-        "~/proj/dotfiles/home/.local/bin",
         "~/.ssh",
         "~/proj/dotfiles/home/.config/systemd"
       ],
