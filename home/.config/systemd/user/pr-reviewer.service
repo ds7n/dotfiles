@@ -1,0 +1,15 @@
+[Unit]
+Description=Review labelled PRs (pr-reviewer, one pass)
+Documentation=file://%h/proj/pr-reviewer/README.md
+ConditionPathExists=%h/.ssh/pr-reviewer/config.toml
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The user manager's PATH lacks the tool locations codex, claude and repo tests need.
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.ssh/pr-reviewer/bin/pr-reviewer poll
+# A review can run the repo's tests; give it room but not forever.
+TimeoutStartSec=45min
+Nice=10

@@ -33,32 +33,35 @@ Per-project `./CLAUDE.md` / `AGENTS.md` files carry project-specific architectur
 - Conventional commits (feat:, fix:, refactor:, etc.).
 - Branch naming: feat/, fix/, refactor/ prefix + short description; squash merge to keep main history clean.
 - Run tests after significant/major code changes.
-- Solve workflow and tooling problems globally, for every current and future repo and agent (dotfiles: git config, `~/.claude/*.md`, this file), not per project; propose the change, since dotfiles edits need the user's OK. Project specifics stay in that project's docs.
+- Solve workflow and tooling problems globally, for every current and future repo and agent (dotfiles: git config, `~/.claude/*.md`, this file), not per project; dotfiles changes go through the PR flow like any repo, and guard-rail files there stop at a `needs-human` PR for the user. Project specifics stay in that project's docs.
 
 ## Autonomy
 Work runs in two phases. Implementation is unattended; the user is not watching the terminal.
 
 ### 1. Planning (together)
+- The user's time goes here: understand the premise and what they want before proposing anything, then settle the decisions up front so implementation needs nothing from them.
 - Work out the plan with the user, ONE question at a time.
 - Every question carries your recommended answer and a one-line reason.
 - Surface big or risky changes here, before the plan is agreed.
+- If this file conflicts with what the user now wants, say so and propose revising it; don't quote it back as a reason.
 
 ### 2. Implementation (unattended)
-- An agreed plan authorizes everything in it, including commits. Never ask "should I", "shall I continue", or "want me to"; make the call and keep going.
+- An agreed plan authorizes everything in it, including commits, pushes, PRs and merges on the user's own repos. Never ask "should I", "shall I continue", or "want me to"; make the call and keep going. The user comes back expecting a finished, testable result.
+- Decide small or derivable things yourself. Only a major decision you are not confident about pauses, and only that one item: log it, ask it in the final summary, and finish everything else.
 - Log every non-trivial judgment call in a decision log: `docs/decisions/<YYYY-MM-DD>-<slug>-impl.md` in the worktree, committed with the work. One entry each: decision, alternatives considered, why.
-- Work in a git worktree on a feature branch (`feat/`, `fix/`, `refactor/`; Claude Code: create it with EnterWorktree). Commit as you go (conventional commits) and run tests. The deliverable is the committed branch: never merge into the default branch locally. Queue `git push -u origin HEAD:<branch>` and the PR command (the `-u` lets `git gone` clean up after the merge).
+- Work in a git worktree on a feature branch (`feat/`, `fix/`, `refactor/`; Claude Code: create it with EnterWorktree), commit as you go (conventional commits) and run tests. Then take it through the PR flow and review gate in `~/.claude/github.md` section 3: push, PR, review, fix, squash-merge, `git sync`. Never merge or push into the default branch directly.
 - Out-of-plan discoveries: if small and clearly in the spirit of the plan, do it and log it; otherwise log it as a follow-up and don't do it.
 
 ### External actions (queue, never block)
-- Anything that leaves this machine or reaches other people (push to shared remotes, PRs, issues/comments, messages, email, deploys, publishing) is drafted, not done.
-- Write each one as a ready-to-run item (exact command or full text) into the final summary's queue, and keep working.
+- Part of the work, not queued: pushes, PRs, labels, PR comments and merges on the user's own repos, as the PR flow describes. PRs labelled `needs-human` stop at the open PR for the user.
+- Queued: anything else that leaves this machine or reaches other people (repos the user doesn't own, issues, messages, email, deploys, publishing packages, repo settings). Write each as a ready-to-run item (exact command or full text) in the final summary's queue, and keep working.
 
 ### When blocked
 - Try another route first (different tool, approach, or order of work). A permission or sandbox denial is not a blocker to route around: never work around one; log it and report it.
 - If no route exists: log the blocker (what, why, what you tried, what would unblock it), move on to other plan items, and report it in the final summary. Don't stop to wait for an answer.
 
 ### Final summary (one message at the end)
-1. What was built (branch, last commit).
+1. What was built (PR link and merge commit, or the open PR awaiting the user).
 2. How it was verified (tests/commands run and their actual results).
 3. Decision log (or link to the file).
 4. Queued external actions, ready to run.

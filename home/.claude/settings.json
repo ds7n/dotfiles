@@ -250,10 +250,12 @@
       "Edit(~/.gitconfig)",
       "Edit(~/proj/dotfiles/home/.config/git/hooks/**)",
       "Edit(~/.config/git/hooks/**)",
-      "Edit(~/proj/dotfiles/install.sh)"
+      "Edit(~/proj/dotfiles/install.sh)",
+      "Edit(~/.ssh/**)",
+      "Edit(~/.config/systemd/**)",
+      "Edit(~/proj/dotfiles/home/.config/systemd/**)"
     ],
     "ask": [
-      "Bash(git push:*)",
       "Bash(ssh:*)",
       "Bash(scp:*)",
       "Bash(rsync * *:*)",
@@ -269,7 +271,7 @@
       "Bash(vercel*)",
       "Bash(wrangler deploy*)",
       "Bash(docker compose exec:*)",
-      "Edit(~/proj/dotfiles/**)",
+      "Edit(~/proj/dotfiles/home/**)",
       "Edit(~/.claude/CLAUDE.md)",
       "Edit(~/.claude/lang/**)",
       "Edit(~/.claude/github.md)",
@@ -311,6 +313,15 @@
           {
             "type": "command",
             "command": "~/.claude/hooks/guard-git-network.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/guard-pr-merge.sh"
           }
         ]
       }
@@ -387,7 +398,9 @@
         "~/.config/environment.d",
         "~/.config/op",
         "~/.config/claude",
-        "~/proj/dotfiles/home/.local/bin"
+        "~/proj/dotfiles/home/.local/bin",
+        "~/.ssh",
+        "~/proj/dotfiles/home/.config/systemd"
       ],
       "denyRead": [
         "~/.aws",
