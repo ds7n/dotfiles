@@ -1,0 +1,11 @@
+[Unit]
+Description=Review labelled PRs (pr-reviewer, one pass)
+Documentation=file://%h/proj/pr-reviewer/README.md
+ConditionPathExists=%h/.ssh/pr-reviewer/config.toml
+
+[Service]
+Type=oneshot
+ExecStart=%h/.ssh/pr-reviewer/bin/pr-reviewer poll
+# A review can run the repo's tests; give it room but not forever.
+TimeoutStartSec=45min
+Nice=10
