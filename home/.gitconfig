@@ -29,6 +29,18 @@
 [credential "https://gist.github.com"]
 	helper =
 	helper = !gh auth git-credential
+# Branch cleanup after PRs merge (GitHub "Automatically delete head branches"
+# on): fetch drops refs for deleted remote branches; `git sync` updates the
+# default branch and runs `git gone`.
+[fetch]
+	prune = true
+[push]
+	autoSetupRemote = true
+[alias]
+	# Remove local branches whose remote branch is gone, and the worktree each
+	# one is checked out in. A worktree with uncommitted work is kept, and so is its branch.
+	gone = "!f() { git for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads | awk '$2 == \"[gone]\" {print $1}' | while read -r b; do wt=$(git worktree list --porcelain | awk -v ref=\"branch refs/heads/$b\" '/^worktree /{p=substr($0, 10)} $0 == ref {print p}'); if [ -n \"$wt\" ]; then git worktree remove \"$wt\" || { echo \"kept $b: worktree $wt has changes\" >&2; continue; }; fi; git branch -D \"$b\"; done; }; f"
+	sync = "!f() { main=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@'); git switch \"${main:-main}\" && git pull --ff-only && git gone; }; f"
 # Per-machine identity and overrides (untracked). Keep last so it wins.
 [include]
 	path = ~/.gitconfig.local
