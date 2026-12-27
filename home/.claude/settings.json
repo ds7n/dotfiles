@@ -3,7 +3,8 @@
   "respectGitignore": true,
   "env": {
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
-    "CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE": "90"
+    "CLAUDE_CODE_AUTOCOMPACT_PCT_OVERRIDE": "90",
+    "CLAUDE_CODE_HORIZONTAL_SCROLL": "0"
   },
   "attribution": {
     "commit": "",
@@ -234,7 +235,22 @@
       "Read(~/.config/op/**)",
       "Edit(~/.config/op/**)",
       "Edit(~/.config/claude/**)",
-      "Edit(~/proj/dotfiles/home/.local/bin/**)"
+      "Edit(~/proj/dotfiles/home/.local/bin/**)",
+      "Edit(~/proj/dotfiles/home/.claude/hooks/**)",
+      "Edit(~/.claude/hooks/**)",
+      "Edit(~/proj/dotfiles/home/.claude/statusline.sh)",
+      "Edit(~/.claude/statusline.sh)",
+      "Edit(~/proj/dotfiles/home/.claude/settings.json)",
+      "Edit(~/proj/dotfiles/home/.bashrc)",
+      "Edit(~/proj/dotfiles/home/.bash_profile)",
+      "Edit(~/proj/dotfiles/home/.profile)",
+      "Edit(~/proj/dotfiles/home/.zshrc)",
+      "Edit(~/proj/dotfiles/home/.config/shell/**)",
+      "Edit(~/proj/dotfiles/home/.gitconfig)",
+      "Edit(~/.gitconfig)",
+      "Edit(~/proj/dotfiles/home/.config/git/hooks/**)",
+      "Edit(~/.config/git/hooks/**)",
+      "Edit(~/proj/dotfiles/install.sh)"
     ],
     "ask": [
       "Bash(git push:*)",
@@ -252,8 +268,14 @@
       "Bash(fly deploy*)",
       "Bash(vercel*)",
       "Bash(wrangler deploy*)",
-      "Bash(docker compose run:*)",
-      "Bash(docker compose exec:*)"
+      "Bash(docker compose exec:*)",
+      "Edit(~/proj/dotfiles/**)",
+      "Edit(~/.claude/CLAUDE.md)",
+      "Edit(~/.claude/lang/**)",
+      "Edit(~/.claude/github.md)",
+      "Edit(~/.claude/skills/**)",
+      "Edit(~/.claude/agents/**)",
+      "Edit(~/.claude/commands/**)"
     ],
     "defaultMode": "auto",
     "disableBypassPermissionsMode": "disable"
@@ -380,18 +402,12 @@
         "~/.config/op"
       ]
     },
-    "excludedCommands": [
-      "git push *",
-      "git fetch *",
-      "git pull *",
-      "git clone *",
-      "git ls-remote *",
-      "docker compose *",
-      "ssh *"
-    ],
     "credentials": {
       "allowPlaintextInject": true
-    }
+    },
+    "excludedCommands": [
+      "docker compose *"
+    ]
   },
   "feedbackDrafts": "off",
   "spinnerTipsEnabled": false,
@@ -400,7 +416,7 @@
   "autoUpdatesChannel": "latest",
   "tui": "fullscreen",
   "skipWorkflowUsageWarning": true,
-  "theme": "dark-ansi",
+  "theme": "custom:dark-selection",
   "editorMode": "vim",
   "agentPushNotifEnabled": true
 }
