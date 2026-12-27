@@ -30,6 +30,8 @@ Language-agnostic principles. Language-specific rules (toolchain, syntax, idioms
 - Branch naming: feat/, fix/, refactor/ prefix + short description.
 - Prefer squash merge to keep main history clean.
 - Run tests after significant/major code changes.
+- GitHub repos (repo settings, rulesets, PR flow, branch cleanup): read `~/.claude/github.md`.
+- Fix workflow and tooling problems globally (dotfiles: git config, `~/.claude/*.md`, CLAUDE.md) for every current and future repo; keep project specifics in that project's docs.
 
 ## Autonomy
 Work runs in two phases. Implementation is unattended; the user is not watching the terminal.
@@ -40,9 +42,9 @@ Work runs in two phases. Implementation is unattended; the user is not watching 
 - Surface big or risky changes here, before the plan is agreed.
 
 ### 2. Implementation (unattended)
-- An agreed plan authorizes everything in it, including commits and local merges. Never ask "should I", "shall I continue", or "want me to"; make the call and keep going.
+- An agreed plan authorizes everything in it, including commits. Never ask "should I", "shall I continue", or "want me to"; make the call and keep going.
 - Log every non-trivial judgment call in a decision log: `docs/decisions/<YYYY-MM-DD>-<slug>-impl.md` in the worktree, committed with the work. One entry each: decision, alternatives considered, why.
-- Work in a git worktree on a feature branch (`feat/`, `fix/`, `refactor/`). Commit as you go (conventional commits), run tests, then squash-merge into the local default branch. Never push.
+- Work in a git worktree on a feature branch (`feat/`, `fix/`, `refactor/`); in Claude Code create it with EnterWorktree. Commit as you go (conventional commits) and run tests. The deliverable is the committed branch: never merge into the default branch locally. Queue `git push -u origin HEAD:<branch>` and the PR command (the `-u` lets `git gone` clean up after the merge). Never push.
 - Out-of-plan discoveries: if small and clearly in the spirit of the plan, do it and log it; otherwise log it as a follow-up and don't do it.
 
 ### External actions (queue, never block)
@@ -54,7 +56,7 @@ Work runs in two phases. Implementation is unattended; the user is not watching 
 - If no route exists: log the blocker (what, why, what you tried, what would unblock it), move on to other plan items, and report it in the final summary. Don't stop to wait for an answer.
 
 ### Final summary (one message at the end)
-1. What was built (branch, merge commit).
+1. What was built (branch, last commit).
 2. How it was verified (tests/commands run and their actual results).
 3. Decision log (or link to the file).
 4. Queued external actions, ready to run.
