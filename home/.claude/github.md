@@ -1,6 +1,6 @@
 # GitHub repo setup and PR workflow
 
-Read when creating or configuring a GitHub repo, or before pushing or opening a PR. GitHub has no account-wide defaults, so every new repo needs steps 1 and 2. The agent never runs them: `gh repo create/edit` is denied and the bot has no admin. Queue them for the user, who runs them outside cred-steward (inside it, `gh` is the bot).
+Read when creating or configuring a GitHub repo, or before pushing or opening a PR. GitHub has no account-wide defaults, so every new repo needs steps 1 and 2. They change repo settings (admin, outward-facing): queue them for the user as ready-to-run commands, never run them yourself.
 
 ## 1. Repo settings (every repo)
 
@@ -20,7 +20,7 @@ New repo in one step: `gh repo create OWNER/REPO --private --clone`, then the co
 
 ## 2. Ruleset `protect-main` (default branch)
 
-Squash only, PR required with 0 approvals, required checks pinned to GitHub Actions, signed commits, linear history, no force push or deletion, admin bypass always. Enforced on public repos (Free) and on paid plans; on a private Free repo it is NOT enforced, so treat that repo as unprotected (agent queues pushes there).
+Squash only, PR required with 0 approvals, required checks pinned to GitHub Actions, signed commits, linear history, no force push or deletion, admin bypass always. Enforced on public repos (Free) and on paid plans; on a private Free repo it is NOT enforced, so treat that repo's default branch as unprotected.
 
 ```sh
 gh api -X POST repos/OWNER/REPO/rulesets --input - <<'JSON'
@@ -52,7 +52,7 @@ JSON
 
 - `actor_id` 5 is the repository admin role; `integration_id` 15368 is GitHub Actions. Unverified from memory: after creating, check with `gh api repos/OWNER/REPO/rulesets/ID` and in Settings > Rules.
 - `CHECK_NAME` = the CI job name as shown on a PR. A workflow with `paths-ignore` never reports on skipped PRs and blocks them: skip at job level instead.
-- Signed commits: unsigned branch commits can block a squash merge even though GitHub signs the squash commit; agents sign as the bot.
+- Signed commits: unsigned branch commits can block a squash merge even though GitHub signs the squash commit, so commit signing must be set up wherever commits are made.
 
 ## 3. Branch lifecycle (all repos, global git config)
 
