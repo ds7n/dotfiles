@@ -34,6 +34,7 @@ Files in `~` are links into this repo, so editing `~/.bashrc` edits
 | Machine-specific shell settings | `~/.shell.local` (sourced last, untracked) |
 | Machine-specific git settings | `~/.gitconfig.local` (included last, untracked) |
 | Remove all links | `stow -D -d ~/dotfiles -t ~ home` |
+| Test the PR merge guard hook | `bash tests/guard-pr-merge.test.sh home/.claude/hooks/guard-pr-merge.sh` |
 | Give Claude Code or Codex secrets they can use but not read | [cred-steward](https://github.com/ds7n/cred-steward) (separate repo) |
 
 ## Layout
@@ -45,5 +46,7 @@ home/                    mirrors ~
   .config/mise/          the tool list
   .config/git/           global ignore and pre-commit secret guard
   .claude/               Claude Code: CLAUDE.md, settings, hooks, skills, agents, commands
+  .config/systemd/user/  pr-reviewer timer (the PR review gate, see .claude/github.md)
+tests/                   shell tests for hooks (not linked into ~)
 install.sh
 ```
