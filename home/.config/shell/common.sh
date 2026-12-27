@@ -65,7 +65,7 @@ export FZF_DEFAULT_OPTS="\
   --color=border:#565f89,gutter:#1a1b26 \
   --layout=default --height=40% --border=rounded"
 export FZF_CTRL_T_OPTS="--preview 'head -80 {}'"
-export FZF_ALT_C_OPTS="--preview 'eza --icons --tree --level=2 {} | head -50'"
+export FZF_ALT_C_OPTS="--preview 'eza --icons=always --tree --level=2 {} | head -50'"
 export FZF_CTRL_R_OPTS="--layout=default"
 
 # --- Prompt: per-host hostname color (tells SSH sessions apart) ---
@@ -86,10 +86,10 @@ fi
 unset _starship_tpl _starship_out
 
 # --- Aliases ---
-alias ls='eza --icons'
-alias ll='eza -lBo --icons'
-alias la='eza -lABo --icons'
-alias lt='eza -lABo -s=modified --icons'
+alias ls='eza --icons=auto'
+alias ll='eza -lBo --icons=auto'
+alias la='eza -lABo --icons=auto'
+alias lt='eza -lABo -s=modified --icons=auto'
 alias grep='grep --color=auto'
 alias tailspin='tspin --disable-builtin-keywords'
 alias pipr='python3 -m pip install -r requirements.txt'
