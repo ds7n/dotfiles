@@ -3,7 +3,9 @@
 #
 # 1. Refuse `git push` to the default branch: work reaches main only through a reviewed PR.
 # 2. Refuse `gh pr merge` unless the pr-reviewer GitHub App's check run on the PR's
-#    CURRENT head commit concluded `success` and the PR has no `needs-human` label.
+#    CURRENT head commit concluded `success`, that run is not a pass the user must merge
+#    (title HUMAN_TITLE), and the PR has no `needs-human` label. The title check holds
+#    even if the label was removed: only the reviewer app can write its check runs.
 # 3. Refuse merges that bypass (1)/(2): `gh pr merge --auto` (merges later, unchecked) and
 #    `gh api` calls to a pull request's merge endpoint.
 #
@@ -20,6 +22,8 @@ CWD=$(jq -r '.cwd // empty' <<<"${INPUT}")
 
 CONFIG="${HOME}/.ssh/pr-reviewer/config.toml"
 CHECK_NAME="pr-reviewer"
+# The reviewer's title for a pass the user must merge (pr-reviewer render.HUMAN_MERGE_TITLE).
+HUMAN_TITLE="Review passed: a human must merge"
 
 block() {
   {
@@ -112,14 +116,20 @@ check_merge() {
     block "the PR is labelled 'needs-human': the user merges it."
   fi
 
-  local runs conclusion
+  local runs conclusion title
   runs=$(ghq api "repos/${nwo}/commits/${sha}/check-runs?check_name=${CHECK_NAME}&per_page=100") \
     || block "could not read check runs from GitHub."
   conclusion=$(jq -r --argjson app "${app_id}" '
     [.check_runs[] | select(.app.id == $app and .status == "completed")]
     | sort_by(.completed_at) | last | .conclusion // "none"' <<<"${runs}")
+  title=$(jq -r --argjson app "${app_id}" '
+    [.check_runs[] | select(.app.id == $app and .status == "completed")]
+    | sort_by(.completed_at) | last | .output.title // ""' <<<"${runs}")
   if [[ "${conclusion}" != "success" ]]; then
     block "no passing '${CHECK_NAME}' check from the reviewer app on head ${sha:0:12} (found: ${conclusion})."
+  fi
+  if [[ "${title}" == "${HUMAN_TITLE}" ]]; then
+    block "the review passed, but the reviewer says the user merges this PR (guard-rail or security change)."
   fi
 }
 
