@@ -47,6 +47,21 @@ Pass `model` and `effort` explicitly on every Agent call; family aliases only; n
 
 If a reviewer's turn fails or comes back empty, retry once; if it fails again, say so in the file and the summary.
 
+**Codex reviewer (when available):** also run one Codex reviewer with the same brief, in parallel (see Calling Codex). It's a different model family, so it catches what Claude reviewers share blind spots on. Merge its findings like any extra reviewer and tag each merged finding's source (`Source: claude | codex | both`). Unavailable, out of quota, or failed twice: note "Codex unavailable", "Codex out of quota" or "Codex failed" in the file and the summary, and continue.
+
+### Calling Codex
+
+1. **Check:** `command -v codex` and `codex login status` reports logged in; otherwise skip as unavailable.
+2. **Prompt file:** write the full prompt to `$TMPDIR/codex-<run>-<role>.txt` with the Write tool. **Inline the contents of every file the reviewer is meant to read** (the artifact and its context, between `--- <path> ---` markers): Codex's own sandbox can't read files when it runs inside Claude's sandbox. Files on the off-limits list stay names only; never inline them.
+3. **Run** as a background Bash call (network hosts `chatgpt.com`, `api.openai.com`, `auth.openai.com`):
+   ```
+   timeout 900 codex --search exec --skip-git-repo-check -s read-only -c model_reasoning_effort=high --output-last-message $TMPDIR/codex-<run>-<role>.out - < $TMPDIR/codex-<run>-<role>.txt > $TMPDIR/codex-<run>-<role>.log 2>&1
+   ```
+   `--search` enables web search. WebSocket "Reconnecting" errors in the log are normal (it falls back to HTTPS).
+4. **Result:** the `.out` file is the answer. Empty, missing, or a non-zero exit is a failure: retry once.
+   **Out of quota:** only for a failed run (by the rule above; a run with a non-empty `.out` and exit 0 is never out of quota, whatever its answer says), if the log matches `usage limit|quota exceeded|out of credits|credit limit|rate limit` (case-insensitive), don't retry: treat Codex as unavailable for the rest of the run and note "Codex out of quota" in the file and the summary. `codex login status` still reports logged in when the quota is gone, so the check in step 1 can't catch this.
+5. **Scope:** Codex has a limited plan; use it once per reviewer slot, never for proofreading or auditing.
+
 ## 4. Findings format (the reviewer must use it)
 
 Severity: **critical** = fails its goal or causes harm if used as is; **major** = produces wrong behavior or forces a cost or safety decision on the implementer; **minor** = local, doesn't change outcomes.

@@ -47,9 +47,20 @@ Slots fill in order, skeptic last. Name, marker, and color are fixed per slot; t
 
 **Models per call, regardless of slot:** advocates `fable`/high, so an option's strength can't track its seat; the skeptic `opus`/xhigh; lenses and the chair use the slot defaults above. Pass `model` and `effort` explicitly on every Agent call; family aliases only. Frontier only: no `haiku`, `sonnet` only if the user opts in. In advocate councils, diversity comes from the perspective prompts and the skeptic; in lens councils the slot mix is a secondary decorrelator.
 
+### Codex seat (when available)
+
+A second model family is the strongest decorrelator, so use Codex when the machine has it:
+
+- **Advocate council:** Codex takes the skeptic seat (it doesn't vote, so its model can't favor an option). **Lens council:** Codex takes one lens seat.
+- Name **Kade**, marker ⚫. The framing lists it like any seat, with `codex` as its model.
+- **Availability:** `command -v codex` and `codex login status` reports logged in. If not, fill the seat with its usual slot and say "Codex unavailable" in the record and chat.
+- **How to call it:** follow "Calling Codex" in the critique skill (`~/.claude/skills/critique/SKILL.md`). Each round is a fresh call: the prompt carries the seat's persona, the member rules above, the context pack, and the record so far, all inlined.
+- **Out of quota** (see critique's "Calling Codex", step 4): no retry. Hand the seat to its usual slot, which gets Codex's prior positions from the record, for this and every later round, and say "Codex out of quota" in the record and chat. An advocate council never runs without its skeptic.
+- **Other failure:** retry once; if it fails again, note it in the record and let its last position stand. No turn yet: fill the seat with its usual slot, as for out of quota.
+
 ## 3. Rounds
 
-Spawn every member in one message so they run in parallel, and continue each across rounds with SendMessage; if continuation is unavailable, re-spawn with its prior positions verbatim. Wait for every member's turn before relaying. Retry a failed or empty turn once; if it fails again, note it in the record and let that member's last stated position stand.
+Spawn every member in one message so they run in parallel (Codex as a background Bash call in the same message), and continue each across rounds with SendMessage; if continuation is unavailable, re-spawn with its prior positions verbatim. Wait for every member's turn before relaying. Retry a failed or empty turn once; if it fails again, note it in the record and let that member's last stated position stand.
 
 **Record as you go.** Create the record (see Output) with the framing and seats before Round 1, and append each round's turns verbatim when the round ends. Relay by giving members the record path; the append is the single transcription point.
 
