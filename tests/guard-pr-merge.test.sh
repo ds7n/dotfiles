@@ -33,7 +33,7 @@ pr() { # labels...
 runs() { # app conclusion [completed_at]
   printf '{"check_runs":[%s]}' "$*" >"$T/runs.json"
 }
-run_ok() { printf '{"app":{"id":%s},"status":"completed","conclusion":"%s","completed_at":"%s"}' "$1" "$2" "$3"; }
+run_ok() { printf '{"app":{"id":%s},"status":"completed","conclusion":"%s","completed_at":"%s","output":{"title":"%s"}}' "$1" "$2" "$3" "${4:-Review passed}"; }
 
 FAIL=0
 expect() { # want(0|2) want_substring branch cmd
@@ -78,6 +78,12 @@ expect 2 "found: none" feat/x "gh pr merge 7 --squash"
 pr needs-human; runs "$(run_ok 4242 success 2026-12-27T10:00:00Z)"
 expect 2 "needs-human" feat/x "gh pr merge 7 --squash"
 pr other; expect 0 "" feat/x "gh pr merge 7 --squash -R o/r"
+# A pass the user must merge: refused by its title even with the label removed.
+pr; runs "$(run_ok 4242 success 2026-12-27T10:00:00Z 'Review passed: a human must merge')"
+expect 2 "the user merges this PR" feat/x "gh pr merge 7 --squash"
+# Only the newest run's title counts: a later plain pass on the same head merges.
+runs "$(run_ok 4242 success 2026-12-27T09:00:00Z 'Review passed: a human must merge'),$(run_ok 4242 success 2026-12-27T10:00:00Z)"
+expect 0 "" feat/x "gh pr merge 7 --squash"
 rm "$HOME/.ssh/pr-reviewer/config.toml"
 expect 2 "not set up" feat/x "gh pr merge 7 --squash"
 expect 2 "gh api" feat/x "gh api -X PUT repos/o/r/pulls/7/merge"
