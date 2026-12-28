@@ -47,6 +47,20 @@ Pass `model` and `effort` explicitly on every Agent call; family aliases only; n
 
 If a reviewer's turn fails or comes back empty, retry once; if it fails again, say so in the file and the summary.
 
+**Codex reviewer (when available):** also run one Codex reviewer with the same brief, in parallel (see Calling Codex). It's a different model family, so it catches what Claude reviewers share blind spots on. Merge its findings like any extra reviewer and tag each merged finding's source (`Source: claude | codex | both`). Unavailable or failed twice: note "Codex unavailable" or "Codex failed" in the file and the summary, and continue.
+
+### Calling Codex
+
+1. **Check:** `command -v codex` and `codex login status` reports logged in; otherwise skip as unavailable.
+2. **Prompt file:** write the full prompt to `$TMPDIR/codex-<run>-<role>.txt` with the Write tool. **Inline every file's contents** the brief refers to (between `--- <path> ---` markers): Codex's own sandbox can't read files when it runs inside Claude's sandbox.
+3. **Run** as a background Bash call (network hosts `chatgpt.com`, `api.openai.com`, `auth.openai.com`):
+   ```
+   timeout 900 codex --search exec --skip-git-repo-check -s read-only -c model_reasoning_effort=high --output-last-message $TMPDIR/codex-<run>-<role>.out - < $TMPDIR/codex-<run>-<role>.txt > $TMPDIR/codex-<run>-<role>.log 2>&1
+   ```
+   `--search` enables web search. WebSocket "Reconnecting" errors in the log are normal (it falls back to HTTPS).
+4. **Result:** the `.out` file is the answer. Empty, missing, or a non-zero exit is a failure: retry once.
+5. **Scope:** Codex has a limited plan; use it once per reviewer slot, never for proofreading or auditing.
+
 ## 4. Findings format (the reviewer must use it)
 
 Severity: **critical** = fails its goal or causes harm if used as is; **major** = produces wrong behavior or forces a cost or safety decision on the implementer; **minor** = local, doesn't change outcomes.

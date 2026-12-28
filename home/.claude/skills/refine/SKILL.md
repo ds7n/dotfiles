@@ -14,7 +14,7 @@ You are the **orchestrator** of a fix loop. Subagents do the work: a scout build
 | Role | Agent | Model | Effort |
 |---|---|---|---|
 | Scout | `refine-scout` | `opus` | high |
-| Critic | `critique-reviewer` (via critique) | `fable` | high (xhigh for high stakes) |
+| Critic | `critique-reviewer` (via critique), plus a Codex reviewer when available (see critique's "Calling Codex") | `fable` (+ `codex`) | high (xhigh for high stakes) |
 | Fixer | `refine-fixer` | `opus` | xhigh |
 | Auditor | `refine-auditor` | `fable` | high |
 | Proofreader | `critique-reviewer` | `fable` | high |
