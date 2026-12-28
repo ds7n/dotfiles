@@ -55,7 +55,8 @@ A second model family is the strongest decorrelator, so use Codex when the machi
 - Name **Kade**, marker ⚫. The framing lists it like any seat, with `codex` as its model.
 - **Availability:** `command -v codex` and `codex login status` reports logged in. If not, fill the seat with its usual slot and say "Codex unavailable" in the record and chat.
 - **How to call it:** follow "Calling Codex" in the critique skill (`~/.claude/skills/critique/SKILL.md`). Each round is a fresh call: the prompt carries the seat's persona, the member rules above, the context pack, and the record so far, all inlined.
-- **Failure:** retry once; if it fails again, note it in the record and let its last position stand (no turn yet: run the round without it).
+- **Out of quota** (see critique's "Calling Codex", step 4): no retry. Hand the seat to its usual slot, which gets Codex's prior positions from the record, for this and every later round, and say "Codex out of quota" in the record and chat. An advocate council never runs without its skeptic.
+- **Other failure:** retry once; if it fails again, note it in the record and let its last position stand. No turn yet: fill the seat with its usual slot, as for out of quota.
 
 ## 3. Rounds
 

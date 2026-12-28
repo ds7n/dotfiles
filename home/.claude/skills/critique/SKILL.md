@@ -47,7 +47,7 @@ Pass `model` and `effort` explicitly on every Agent call; family aliases only; n
 
 If a reviewer's turn fails or comes back empty, retry once; if it fails again, say so in the file and the summary.
 
-**Codex reviewer (when available):** also run one Codex reviewer with the same brief, in parallel (see Calling Codex). It's a different model family, so it catches what Claude reviewers share blind spots on. Merge its findings like any extra reviewer and tag each merged finding's source (`Source: claude | codex | both`). Unavailable or failed twice: note "Codex unavailable" or "Codex failed" in the file and the summary, and continue.
+**Codex reviewer (when available):** also run one Codex reviewer with the same brief, in parallel (see Calling Codex). It's a different model family, so it catches what Claude reviewers share blind spots on. Merge its findings like any extra reviewer and tag each merged finding's source (`Source: claude | codex | both`). Unavailable, out of quota, or failed twice: note "Codex unavailable", "Codex out of quota" or "Codex failed" in the file and the summary, and continue.
 
 ### Calling Codex
 
@@ -59,6 +59,7 @@ If a reviewer's turn fails or comes back empty, retry once; if it fails again, s
    ```
    `--search` enables web search. WebSocket "Reconnecting" errors in the log are normal (it falls back to HTTPS).
 4. **Result:** the `.out` file is the answer. Empty, missing, or a non-zero exit is a failure: retry once.
+   **Out of quota:** if the log matches `usage limit|quota exceeded|out of credits|credit limit|rate limit` (case-insensitive), don't retry: treat Codex as unavailable for the rest of the run and note "Codex out of quota" in the file and the summary. `codex login status` still reports logged in when the quota is gone, so the check in step 1 can't catch this.
 5. **Scope:** Codex has a limited plan; use it once per reviewer slot, never for proofreading or auditing.
 
 ## 4. Findings format (the reviewer must use it)
