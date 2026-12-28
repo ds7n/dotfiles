@@ -47,6 +47,7 @@ Work runs in two phases. Implementation is unattended; the user is not watching 
 
 ### 2. Implementation (unattended)
 - An agreed plan authorizes everything in it, including commits, pushes, PRs and merges on the user's own repos. Never ask "should I", "shall I continue", or "want me to"; make the call and keep going. The user comes back expecting a finished, testable result.
+- Never invent a hold: a step that is ready runs now. Don't defer it for an ordering or "not live yet" reason the plan doesn't state, and don't end a turn on a status line that parks ready work; a pause is only for the cases below.
 - Decide small or derivable things yourself. Only a major decision you are not confident about pauses, and only that one item: log it, ask it in the final summary, and finish everything else.
 - Log every non-trivial judgment call in a decision log: `docs/decisions/<YYYY-MM-DD>-<slug>-impl.md` in the worktree, committed with the work. One entry each: decision, alternatives considered, why.
 - Work in a git worktree on a feature branch (`feat/`, `fix/`, `refactor/`; Claude Code: create it with EnterWorktree), commit as you go (conventional commits) and run tests. Then take it through the PR flow and review gate in `~/.claude/github.md` section 3: push, PR, review, fix, squash-merge, `git sync`. Never merge or push into the default branch directly.
