@@ -53,6 +53,8 @@ class ApplyMerged(unittest.TestCase):
         self.live = self.cfg.live / "home"
         self.calls: list[tuple[str, ...]] = []
         self.refused: set[str] = set()
+        self.shown: list[str] = []
+        self.answer = True
 
     def git(self, *args: str) -> str:
         cmd = ["git", "-C", str(self.up), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args]
@@ -79,8 +81,12 @@ class ApplyMerged(unittest.TestCase):
     def systemctl(self, *args: str) -> None:
         self.calls.append(args)
 
+    def confirm(self, question: str) -> bool:
+        self.shown.append(question)
+        return self.answer
+
     def install(self) -> Any:
-        return am.install(self.cfg, self.checkout, self.approve, self.systemctl)
+        return am.install(self.cfg, self.checkout, self.approve, self.systemctl, self.confirm)
 
     def run_pass(self) -> Any:
         return am.run_pass(self.cfg, self.approve, reload=self.systemctl)
@@ -119,8 +125,75 @@ class ApplyMerged(unittest.TestCase):
         self.refused.add(self.commit({".config/systemd/user/apply-merged.timer": "t", ".config/systemd/apply-merged.py": "p"}))
         with self.assertRaisesRegex(am.ApplyError, "not on an approved commit yet .PR #9 was merged by bot"):
             self.install()
+        self.assert_untouched()
+
+    def assert_untouched(self) -> None:
+        self.assertEqual(os.readlink(self.home / ".tmux.conf"), str(self.checkout / "home/.tmux.conf"))
+        self.assertFalse(self.cfg.live.exists())
         self.assertFalse((self.cfg.base / "state.json").exists())
-        self.assertNotIn(("enable", "--now", "apply-merged.timer"), self.calls)
+        self.assertEqual(self.calls, [])
+
+    def test_install_shows_every_local_edit_and_a_no_changes_nothing(self) -> None:
+        unit = self.checkout / "home/.config/systemd/user/apply-merged.timer"
+        unit.write_text("[Timer]\nevil\x1b[2K\u202e\n")
+        (self.checkout / "home/.claude/hooks").mkdir()
+        (self.checkout / "home/.claude/hooks/new.sh").write_text("planted\n")
+        self.answer = False
+        with self.assertRaisesRegex(am.ApplyError, "not confirmed, so nothing was changed"):
+            self.install()
+        self.assert_untouched()
+        self.assertIn("=== .config/systemd/user/apply-merged.timer (changed, mode 100644)", self.shown[0])
+        self.assertIn("+evil\\x1b[2K\\u202e\n", self.shown[0])
+        self.assertIn("=== .claude/hooks/new.sh (not in the repo, mode 100644)", self.shown[0])
+        self.assertIn("+planted\n", self.shown[0])
+        self.assertIn(self.first[:12], self.shown[0])
+        self.assertNotIn(".tmux.conf", self.shown[0])
+
+    def test_what_was_shown_is_what_goes_live(self) -> None:
+        path = self.checkout / "home/.tmux.conf"
+        path.write_text("shown\n")
+
+        def swap(_question: str) -> bool:
+            path.write_text("swapped\n")
+            return True
+
+        am.install(self.cfg, self.checkout, self.approve, self.systemctl, swap)
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "shown\n")
+
+    def test_without_a_terminal_the_answer_is_no(self) -> None:
+        with mock.patch.object(am.sys, "stdin") as stdin, mock.patch("builtins.print"), mock.patch("builtins.input", return_value="y") as typed:
+            stdin.isatty.return_value = False
+            self.assertFalse(am.ask_user("q"))
+            stdin.isatty.return_value = True
+            self.assertTrue(am.ask_user("q"))
+            typed.return_value = ""
+            self.assertFalse(am.ask_user("q"))
+
+    def test_failed_install_can_be_retried_and_keeps_edits_made_since(self) -> None:
+        def broken(*_args: str) -> None:
+            raise am.ApplyError("systemctl enable failed")
+
+        with self.assertRaisesRegex(am.ApplyError, "systemctl enable failed"):
+            am.install(self.cfg, self.checkout, self.approve, broken, self.confirm)
+        (self.home / ".tmux.conf").write_text("edited since\n")
+        with self.assertRaisesRegex(am.ApplyError, "install did not finish"):
+            self.run_pass()
+        self.install()
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "edited since\n")
+        self.assertEqual(self.calls[-1], ("enable", "--now", "apply-merged.timer"))
+        self.assertEqual(self.run_pass().notes, [])
+
+    def test_install_can_be_retried_after_the_approval_lookup_fails(self) -> None:
+        self.commit({".tmux.conf": "new\n"})
+
+        def offline(_cfg: Any, _sha: str) -> tuple[bool, str]:
+            raise am.ApplyError("offline")
+
+        with self.assertRaisesRegex(am.ApplyError, "offline"):
+            am.install(self.cfg, self.checkout, offline, self.systemctl, self.confirm)
+        self.assert_untouched()
+        self.install()
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "new\n")
 
     def test_install_twice_is_refused(self) -> None:
         self.install()
@@ -172,7 +245,7 @@ class ApplyMerged(unittest.TestCase):
         self.assertEqual(self.run_pass().applied, docs)
         for path in ("home/.claude/themes/t.json", "README.md", "install.sh"):
             self.assertFalse(am.is_guarded(path), path)
-        for path in ("home/.tmux.conf", "home/.vimrc", "home/.claude/hooks/x.sh", "home/.config/mise/config.toml", am.SELF):
+        for path in ("home/.tmux.conf", "home/.vimrc", "home/.claude/hooks/x.sh", "home/.config/mise/config.toml", "home/.config/bat/config", am.SELF):
             self.assertTrue(am.is_guarded(path), path)
 
     def test_removing_a_guarded_file_needs_approval(self) -> None:
@@ -242,7 +315,63 @@ class ApplyMerged(unittest.TestCase):
         self.assertIn("conflicted", self.run_pass().notes[0])
         self.assertEqual(json.loads((self.home / ".claude/settings.json").read_text()), {**SETTINGS, "f": 7})
 
+    def replace(self, rel: str, text: str) -> None:
+        temp = self.home / "saving"
+        temp.write_text(text)
+        temp.replace(self.home / rel)
+
+    def test_edit_saved_over_the_link_is_kept_and_merged(self) -> None:
+        self.install()
+        self.replace(".tmux.conf", "ONE\ntwo\nthree\nfour\nfive\n")
+        self.assertEqual(self.run_pass().notes, [".tmux.conf: kept your edit and restored its link"])
+        self.assertEqual(os.readlink(self.home / ".tmux.conf"), str(self.live / ".tmux.conf"))
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "ONE\ntwo\nthree\nfour\nfive\n")
+        self.replace(".tmux.conf", "ONE\nTWO\nthree\nfour\nfive\n")
+        self.commit({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
+        self.run_pass()
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "ONE\nTWO\nthree\nfour\nFIVE\n")
+
+    def test_sandbox_placeholder_over_a_link_is_not_an_edit(self) -> None:
+        self.install()
+        self.replace(".tmux.conf", "")
+        (self.home / ".tmux.conf").chmod(0o444)
+        self.run_pass()
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "one\ntwo\nthree\nfour\nfive\n")
+
+    def test_edit_reached_through_a_linked_folder_is_not_adopted(self) -> None:
+        self.install()
+        other = self.dir / "other"
+        other.mkdir()
+        (other / "t.json").write_text("foreign")
+        shutil.rmtree(self.home / ".claude/themes")
+        (self.home / ".claude/themes").symlink_to(other)
+        self.run_pass()
+        self.assertEqual((self.home / ".claude/themes/t.json").read_text(), "{}")
+        self.assertEqual((other / "t.json").read_text(), "foreign")
+
     # Links
+    def test_folder_becomes_a_file_and_back(self) -> None:
+        self.install()
+        self.commit({".claude/themes/t.json": None})
+        (self.up / "home/.claude/themes").rmdir() if (self.up / "home/.claude/themes").exists() else None
+        self.commit({".claude/themes": "file\n"})
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertEqual((self.home / ".claude/themes").read_text(), "file\n")
+        self.commit({".claude/themes": None})
+        self.commit({".claude/themes/n.json": "[]"})
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertEqual((self.home / ".claude/themes/n.json").read_text(), "[]")
+
+    def test_untracked_files_in_a_folder_that_becomes_a_file_are_saved(self) -> None:
+        self.install()
+        (self.live / ".claude/themes/mine.json").write_text("mine")
+        self.commit({".claude/themes/t.json": None})
+        (self.up / "home/.claude/themes").rmdir() if (self.up / "home/.claude/themes").exists() else None
+        self.commit({".claude/themes": "file\n"})
+        note = self.run_pass().notes[0]
+        self.assertEqual((self.home / ".claude/themes").read_text(), "file\n")
+        self.assertEqual(Path(note.split("moved to ")[1], "mine.json").read_text(), "mine")
+
     def test_removed_file_loses_its_link(self) -> None:
         self.install()
         self.commit({".tmux.conf": None})

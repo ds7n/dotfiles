@@ -227,6 +227,7 @@
       "Bash(git reset --hard:*)",
       "Bash(git clean -f:*)",
       "Bash(git clean -fd:*)",
+      "Bash(git branch -D:*)",
       "Bash(gh repo delete:*)",
       "Bash(gh release delete:*)",
       "Bash(gh secret:*)",

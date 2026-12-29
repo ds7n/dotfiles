@@ -31,7 +31,7 @@ commit you did not merge.
 
 | To... | Do |
 |---|---|
-| Set it up, once | `python3 -I home/.config/systemd/apply-merged.py install -c <checkout ~ links into now>` |
+| Set it up, once | `python3 -I home/.config/systemd/apply-merged.py install -c <checkout ~ links into now>` (shows the checkout's local edits and asks before anything goes live) |
 | See its state | `python3 -I ~/.ssh/apply-merged/apply-merged.py status` |
 | Approve a commit it refused | `python3 -I ~/.ssh/apply-merged/apply-merged.py accept <sha>` |
 

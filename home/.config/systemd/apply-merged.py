@@ -18,6 +18,7 @@ Commands: run (default), install, status, accept SHA. Standard library only.
 """
 
 import argparse
+import difflib
 import fcntl
 import fnmatch
 import json
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
@@ -37,12 +39,13 @@ from typing import Any
 
 PACKAGE = "home"
 SELF = f"{PACKAGE}/.config/systemd/apply-merged.py"
+TIMER = f"{PACKAGE}/.config/systemd/user/apply-merged.timer"
 UNITS = f"{PACKAGE}/.config/systemd/"
 # Everything under home/ goes live, and most of it can run code or steer an agent. So all
-# of it is guarded except plain data files.
+# of it is guarded except plain data files. A config that can name a program to run (bat's
+# pager, for one) is not plain data.
 UNGUARDED = (
     f"{PACKAGE}/.claude/themes/*.json",
-    f"{PACKAGE}/.config/bat/config",
     f"{PACKAGE}/.config/btop/*",
     f"{PACKAGE}/.config/glow/*",
     f"{PACKAGE}/.config/tailspin/*",
@@ -118,7 +121,7 @@ def _git(cfg: Config, *args: str, ok: tuple[int, ...] = (0,)) -> bytes:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
     }
-    done = subprocess.run(["git", "--git-dir", str(cfg.base / "dotfiles.git"), *args], capture_output=True, env=env, cwd="/")
+    done = subprocess.run(["git", "--git-dir", str(cfg.base / "dotfiles.git"), *args], check=False, capture_output=True, env=env, cwd="/")
     if done.returncode not in ok:
         raise ApplyError(f"git {args[0]} failed: {done.stderr.decode(errors='replace').strip()[:300]}")
     return done.stdout
@@ -250,11 +253,50 @@ def _merge(cfg: Config, base: Entry, new: Entry, local: Entry, rel: str) -> Entr
     return Entry(new.mode, merged)
 
 
+def _is_placeholder(path: Path) -> bool:
+    """Whether a path is the empty read-only file agent sandboxes leave at protected names."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    info = path.stat()
+    return not info.st_size and not info.st_mode & 0o200
+
+
+def _blocked(root: Path, rel: str) -> Path | None:
+    """Return the topmost parent of ``rel`` under ``root`` that is not a real folder, if any."""
+    for parent in reversed(PurePosixPath(rel).parents[:-1]):
+        path = root / parent
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            return path
+    return None
+
+
+def adopt_edits(cfg: Config) -> list[str]:
+    """Take in edits saved over a link in ~.
+
+    Many editors save by replacing the file, which turns the link into a regular file. Its
+    content moves to the live tree, where it counts as a local edit, and the link is restored.
+    """
+    notes = []
+    for rel in list(_live_files(cfg)):
+        source, target = cfg.live / PACKAGE / rel, cfg.home / rel
+        if _blocked(cfg.home, rel) or target.is_symlink() or not target.is_file() or _is_placeholder(target):
+            continue
+        entry = _read(target)
+        if entry is None:
+            continue
+        _write(source, entry)
+        _write(target, Entry("120000", str(source).encode()))
+        notes.append(f"{rel}: kept your edit and restored its link")
+    return notes
+
+
 def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path) -> list[str]:
     """Bring the live tree from ``old`` to ``new``, keeping local edits. Returns notes."""
     notes = []
-    for rel in sorted(old.keys() | new.keys()):
-        path = cfg.live / PACKAGE / rel
+    root = cfg.live / PACKAGE
+    # Removals first: a folder may be turning into a file, or a file into a folder.
+    for rel in sorted(old.keys() | new.keys(), key=lambda rel: (rel in new, rel)):
+        path = root / rel
         base, target, local = old.get(rel), new.get(rel), _read(path)
         if local == target or (base == target and local is not None):
             continue
@@ -269,9 +311,21 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
             _write(backup / "live" / rel, local)
             notes.append(f"{rel}: your local edits conflicted; saved in {backup / 'live' / rel}")
         if target is None:
-            path.unlink(missing_ok=True)
-        else:
-            _write(path, target)
+            if local is not None:
+                path.unlink()
+            for parent in path.parents:
+                if parent == root or not parent.is_dir() or any(parent.iterdir()):
+                    break
+                parent.rmdir()
+            continue
+        # Only files of yours that the repo does not track can still be in the way.
+        in_way = _blocked(root, rel) or (path if path.is_dir() and not path.is_symlink() else None)
+        if in_way is not None:
+            saved = backup / "live" / in_way.relative_to(root)
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(in_way, saved)
+            notes.append(f"{in_way.relative_to(root)}: was in the way; moved to {saved}")
+        _write(path, target)
     return notes
 
 
@@ -306,16 +360,17 @@ def link_home(cfg: Config, backup: Path, checkout: Path | None = None) -> list[s
     notes = []
     for rel in _live_files(cfg):
         source, target = cfg.live / PACKAGE / rel, cfg.home / rel
-        for parent in reversed(PurePosixPath(rel).parents[:-1]):
-            if (cfg.home / parent).is_symlink():
-                notes.append(_set_aside(cfg, cfg.home / parent, backup))
-                break
+        blocked = _blocked(cfg.home, rel)
+        if blocked is not None:
+            notes.append(_set_aside(cfg, blocked, backup))
         if target.is_symlink():
             points_to = Path(os.path.normpath(target.parent / os.readlink(target)))
             if points_to == source:
                 continue
             if checkout is None or points_to != checkout / PACKAGE / rel:
                 notes.append(_set_aside(cfg, target, backup))
+        elif target.is_dir() and not any(target.iterdir()):
+            target.rmdir()
         elif target.exists():
             notes.append(_set_aside(cfg, target, backup))
         _write(target, Entry("120000", str(source).encode()))
@@ -326,20 +381,22 @@ def unlink_removed(cfg: Config, removed: set[str]) -> None:
     """Remove links in ~ to files that left the live tree."""
     for rel in removed:
         source, target = cfg.live / PACKAGE / rel, cfg.home / rel
-        if target.is_symlink() and os.readlink(target) == str(source) and not source.exists():
+        if target.is_symlink() and os.readlink(target) == str(source) and not source.is_file():
             target.unlink()
 
 
 # --- state ---
 
 
-def _load_state(cfg: Config) -> dict[str, Any]:
+def _load_state(cfg: Config, *, installing: bool = False) -> dict[str, Any]:
     try:
         state: dict[str, Any] = json.loads((cfg.base / "state.json").read_text())
     except FileNotFoundError:
         raise ApplyError("not installed: run the install command first") from None
     if not _SHA.fullmatch(str(state.get("applied"))):
         raise ApplyError("state.json has no valid applied commit")
+    if not state.get("installed") and not installing:
+        raise ApplyError("the install did not finish: run the install command again")
     return state
 
 
@@ -348,7 +405,7 @@ def _save_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def _systemctl(*args: str) -> None:
-    done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    done = subprocess.run(["systemctl", "--user", *args], check=False, capture_output=True, text=True)
     if done.returncode:
         raise ApplyError(f"systemctl {args[0]} failed: {done.stderr.strip()[:200]}")
 
@@ -359,17 +416,19 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     Args:
         cfg: Paths and repo.
         approve: Decides whether a guarded commit was approved.
-        checkout: See ``link_home``.
+        checkout: Set during install only. See ``link_home``.
         reload: Called with ``daemon-reload`` when unit files changed.
     """
-    state = _load_state(cfg)
+    state = _load_state(cfg, installing=checkout is not None)
     applied = state["applied"]
     out = last_approved(cfg, applied, fetch(cfg), approve, set(state.get("accepted", [])))
     old, new = tree(cfg, applied), tree(cfg, out.applied)
     backup = cfg.home / ".dotfiles-backup" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    if checkout is None:  # During install, a file in ~ was never one of our links.
+        out.notes += adopt_edits(cfg)
     out.notes += update_live(cfg, old, new, backup)
-    out.notes += link_home(cfg, backup, checkout)
     unlink_removed(cfg, old.keys() - new.keys())
+    out.notes += link_home(cfg, backup, checkout)
     own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
     if own is not None:
         _write(cfg.base / "apply-merged.py", own)
@@ -410,42 +469,88 @@ def checkout_head(checkout: Path, branch: str) -> str | None:
     return None
 
 
-def install(cfg: Config, checkout: Path, approve: Approver = merged_by_owner, systemctl: Callable[..., None] = _systemctl) -> Outcome:
-    """Set up the job: copy what is live now, then do a first pass over it."""
-    if (cfg.base / "state.json").exists():
-        raise ApplyError(f"already installed in {cfg.base}")
-    if not (checkout / PACKAGE).is_dir():
-        raise ApplyError(f"{checkout} is not a dotfiles checkout")
-    cfg.base.mkdir(parents=True, exist_ok=True)
-    cfg.base.chmod(0o700)
-    tip = fetch(cfg)
-    base = checkout_head(checkout, cfg.branch)
-    if base is None or not is_ancestor(cfg, base, tip):
-        raise ApplyError(f"the {cfg.branch} branch of {checkout} is not on GitHub's {cfg.branch}; update it first")
-    known = tree(cfg, base)
+def _checkout_files(checkout: Path) -> dict[str, Entry]:
+    """Read what a checkout's package holds now, committed or not."""
+    files = {}
     root = checkout / PACKAGE
     for folder, _, names in os.walk(root):
         for name in names:
             path = Path(folder, name)
             rel = str(path.relative_to(root))
-            entry = _read(path)
-            # Agent sandboxes leave empty read-only files at protected names: not content.
-            placeholder = entry is not None and entry.mode != "120000" and not entry.data and not path.stat().st_mode & 0o200
-            if entry is None or placeholder or any(fnmatch.fnmatchcase(f"/{rel}", glob) for glob in SKIP_LOCAL):
+            if _is_placeholder(path) or any(fnmatch.fnmatchcase(f"/{rel}", glob) for glob in SKIP_LOCAL):
                 continue
-            if entry != known.get(rel):
-                print(f"  keeping your local version: {rel}")
+            entry = _read(path)
+            if entry is not None:
+                files[rel] = entry
+    return files
+
+
+def _printable(text: str) -> str:
+    """Escape control and invisible characters, so a file cannot disguise what it holds."""
+    return "".join(c if c in "\n\t" or unicodedata.category(c)[0] != "C" else c.encode("unicode_escape").decode() for c in text)
+
+
+def describe_edits(known: dict[str, Entry], local: dict[str, Entry]) -> str:
+    """Return a diff of every local file that differs from the commit it is based on."""
+    parts = []
+    for rel in sorted(local):
+        old, new = known.get(rel), local[rel]
+        if old == new:
+            continue
+        label = "changed" if old else "not in the repo"
+        parts.append(f"\n=== {rel} ({label}, mode {new.mode})\n")
+        before = old.data.decode(errors="backslashreplace").splitlines() if old else []
+        after = new.data.decode(errors="backslashreplace").splitlines()
+        parts += [f"{line}\n" for line in list(difflib.unified_diff(before, after, lineterm=""))[2:]]
+    return _printable("".join(parts))
+
+
+def ask_user(question: str) -> bool:
+    """Show what is about to go live and ask. Without a terminal the answer is no."""
+    print(question)
+    return sys.stdin.isatty() and input("Make this live? [y/N] ").strip().lower() in ("y", "yes")
+
+
+def install(
+    cfg: Config,
+    checkout: Path,
+    approve: Approver = merged_by_owner,
+    systemctl: Callable[..., None] = _systemctl,
+    confirm: Callable[[str], bool] = ask_user,
+) -> Outcome:
+    """Set up the job: copy what is live now, then do a first pass over it.
+
+    An agent can write the checkout, so its commit and its local edits go live only once
+    ``confirm`` has been shown them. An install that failed part way can be run again: it
+    carries on from the live tree.
+    """
+    state_file = cfg.base / "state.json"
+    if state_file.exists() and _load_state(cfg, installing=True).get("installed"):
+        raise ApplyError(f"already installed in {cfg.base}")
+    if not (checkout / PACKAGE).is_dir():
+        raise ApplyError(f"{checkout} is not a dotfiles checkout")
+    cfg.base.mkdir(parents=True, exist_ok=True)
+    cfg.base.chmod(0o700)
+    if not state_file.exists():
+        tip = fetch(cfg)
+        base = checkout_head(checkout, cfg.branch)
+        if base is None or not is_ancestor(cfg, base, tip):
+            raise ApplyError(f"the {cfg.branch} branch of {checkout} is not on GitHub's {cfg.branch}; update it first")
+        first = last_approved(cfg, base, tip, approve, set())
+        if not {SELF.removeprefix(f"{PACKAGE}/"), TIMER.removeprefix(f"{PACKAGE}/")} <= tree(cfg, first.applied).keys():
+            raise ApplyError(f"the apply job itself is not on an approved commit yet ({first.why or 'merge its pull request first'})")
+        known, local = tree(cfg, base), _checkout_files(checkout)
+        subject = _printable(_git(cfg, "log", "-1", "--format=%s", base).decode(errors="replace").strip())
+        edits = describe_edits(known, local) or "\nNo local edits.\n"
+        if not confirm(f"{edits}\nStarting point: {base[:12]} ({subject}), with the local edits above."):
+            raise ApplyError("not confirmed, so nothing was changed")
+        for rel, entry in {**known, **local}.items():
             _write(cfg.live / PACKAGE / rel, entry)
-    for rel, entry in known.items():
-        if _read(cfg.live / PACKAGE / rel) is None:
-            _write(cfg.live / PACKAGE / rel, entry)
-    _save_json(cfg.base / "state.json", {"applied": base, "accepted": []})
+        _save_json(state_file, {"applied": base, "accepted": [], "installed": False})
     out = run_pass(cfg, approve, checkout=checkout, reload=systemctl)
-    if not (cfg.home / ".config/systemd/user/apply-merged.timer").exists() or not (cfg.base / "apply-merged.py").exists():
-        (cfg.base / "state.json").unlink()
-        raise ApplyError(f"the apply job itself is not on an approved commit yet ({out.why or 'merge its pull request first'})")
     systemctl("daemon-reload")
     systemctl("enable", "--now", "apply-merged.timer")
+    _save_json(state_file, {**_load_state(cfg, installing=True), "installed": True})
     return out
 
 
