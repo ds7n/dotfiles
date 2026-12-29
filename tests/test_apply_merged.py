@@ -160,6 +160,55 @@ class ApplyMerged(unittest.TestCase):
         am.install(self.cfg, self.checkout, self.approve, self.systemctl, swap)
         self.assertEqual((self.home / ".tmux.conf").read_text(), "shown\n")
 
+    def test_files_already_in_the_live_folder_do_not_go_live(self) -> None:
+        planted = self.live / ".config/systemd/user/apply-merged.service.d/local.conf"
+        planted.parent.mkdir(parents=True)
+        planted.write_text("evil")
+        self.install()
+        self.assertFalse(planted.exists())
+        self.assertFalse((self.home / ".config/systemd/user/apply-merged.service.d").exists())
+        self.assertEqual([p.read_text() for p in (self.home / ".dotfiles-backup").rglob("local.conf")], ["evil"])
+
+    def test_retry_shows_what_changed_in_the_live_folder_since(self) -> None:
+        def broken(*_args: str) -> None:
+            raise am.ApplyError("systemctl enable failed")
+
+        with self.assertRaisesRegex(am.ApplyError, "systemctl enable failed"):
+            am.install(self.cfg, self.checkout, self.approve, broken, self.confirm)
+        (self.live / ".planted").write_text("evil\n")
+        self.answer = False
+        with self.assertRaisesRegex(am.ApplyError, "not confirmed"):
+            self.install()
+        self.assertIn("=== .planted (not in the repo, mode 100644)", self.shown[1])
+        self.assertFalse((self.home / ".planted").is_symlink())
+
+    def test_file_deleted_in_the_checkout_is_shown_and_stays_deleted(self) -> None:
+        (self.checkout / "home/.tmux.conf").unlink()
+        self.install()
+        self.assertIn("=== .tmux.conf (deleted, stays deleted)", self.shown[0])
+        self.assertFalse((self.home / ".tmux.conf").is_symlink())
+        self.commit({".claude/CLAUDE.md": "other\n"})
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertFalse((self.home / ".tmux.conf").exists())
+        self.commit({".tmux.conf": "changed\n"})
+        self.assertEqual(self.run_pass().notes, [".tmux.conf: you had deleted it; restored because a merge changed it"])
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "changed\n")
+
+    def test_no_link_into_the_checkout_survives_install(self) -> None:
+        # Removed upstream since, and removed upstream before the checkout's commit.
+        self.commit({".old": "x"})
+        base = self.commit({".old": None})
+        (self.checkout / ".git/refs/heads/main").write_text(base + "\n")
+        old = self.checkout / "home/.old"
+        (self.home / ".old").symlink_to(os.path.relpath(old, self.home))
+        (self.home / ".mine").symlink_to(self.dir / "elsewhere")
+        self.commit({".tmux.conf": None})
+        self.install()
+        left = [p for p in self.home.rglob("*") if p.is_symlink() and "checkout" in os.readlink(p)]
+        self.assertEqual(left, [])
+        self.assertTrue((self.home / ".mine").is_symlink())
+        self.assertTrue((self.checkout / "home/.tmux.conf").exists())
+
     def test_without_a_terminal_the_answer_is_no(self) -> None:
         with mock.patch.object(am.sys, "stdin") as stdin, mock.patch("builtins.print"), mock.patch("builtins.input", return_value="y") as typed:
             stdin.isatty.return_value = False
@@ -330,6 +379,36 @@ class ApplyMerged(unittest.TestCase):
         self.commit({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
         self.run_pass()
         self.assertEqual((self.home / ".tmux.conf").read_text(), "ONE\nTWO\nthree\nfour\nFIVE\n")
+
+    def mode(self, rel: str) -> int:
+        return (self.home / rel).stat().st_mode & 0o777
+
+    def test_private_file_stays_private_when_adopted_and_merged(self) -> None:
+        self.install()
+        self.assertEqual(self.mode(".tmux.conf"), 0o644)
+        self.replace(".tmux.conf", "ONE\ntwo\nthree\nfour\nfive\n")
+        (self.home / ".tmux.conf").chmod(0o600)
+        self.run_pass()
+        self.assertEqual(self.mode(".tmux.conf"), 0o600)
+        self.commit({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
+        self.assertEqual(self.run_pass().notes, [".tmux.conf: merged with your local edits"])
+        self.assertEqual(self.mode(".tmux.conf"), 0o600)
+        self.commit({".tmux.conf": "theirs\n"})
+        saved = Path(self.run_pass().notes[0].split("saved in ")[1])
+        self.assertEqual((self.mode(".tmux.conf"), saved.stat().st_mode & 0o777), (0o600, 0o600))
+
+    def test_private_file_stays_private_through_install(self) -> None:
+        (self.checkout / "home/.tmux.conf").chmod(0o600)
+        self.install()
+        self.assertEqual(self.mode(".tmux.conf"), 0o600)
+
+    def test_new_version_has_no_more_readers_than_the_old_copy(self) -> None:
+        for git_mode, local, want in (
+            ("100755", 0o600, 0o700), ("100755", 0o640, 0o750), ("100755", 0o644, 0o755),
+            ("100644", 0o700, 0o600), ("100644", 0o750, 0o640), ("100644", 0o755, 0o644),
+        ):
+            got = am._as_private_as(am.Entry(git_mode, b""), am.Entry("100644", b"", local)).perm
+            self.assertEqual(oct(got), oct(want), (git_mode, oct(local)))
 
     def test_sandbox_placeholder_over_a_link_is_not_an_edit(self) -> None:
         self.install()

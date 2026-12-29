@@ -32,7 +32,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -91,10 +91,11 @@ class Config:
 
 @dataclass(frozen=True)
 class Entry:
-    """One file in a commit: its git mode and content."""
+    """One file: its git mode and content, and for a file on disk who may read it."""
 
     mode: str
     data: bytes
+    perm: int | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -212,7 +213,17 @@ def _read(path: Path) -> Entry | None:
         return Entry("120000", os.readlink(path).encode())
     if not path.is_file():
         return None
-    return Entry("100755" if os.access(path, os.X_OK) else "100644", path.read_bytes())
+    perm = path.stat().st_mode & 0o755  # Only the owner ever gets to write.
+    return Entry("100755" if perm & 0o100 else "100644", path.read_bytes(), perm)
+
+
+def _as_private_as(entry: Entry, local: Entry | None) -> Entry:
+    """Give a new version of a file no more readers than the copy it replaces has."""
+    if entry.mode == "120000" or local is None or local.perm is None:
+        return entry
+    wide = 0o755 if entry.mode == "100755" else 0o644
+    readers = sum(wide & (0o7 << shift) for shift in (3, 0) if local.perm & (0o4 << shift))
+    return replace(entry, perm=wide & 0o700 | readers)
 
 
 def _write(path: Path, entry: Entry) -> None:
@@ -227,7 +238,7 @@ def _write(path: Path, entry: Entry) -> None:
         temp.unlink()
         temp.symlink_to(entry.data.decode())
     else:
-        temp.chmod(0o755 if entry.mode == "100755" else 0o644)
+        temp.chmod(entry.perm if entry.perm is not None else 0o755 if entry.mode == "100755" else 0o644)
     temp.replace(path)
 
 
@@ -298,13 +309,16 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
     for rel in sorted(old.keys() | new.keys(), key=lambda rel: (rel in new, rel)):
         path = root / rel
         base, target, local = old.get(rel), new.get(rel), _read(path)
-        if local == target or (base == target and local is not None):
+        # Unchanged upstream: whatever you did to it stays, deleting it included.
+        if target in (local, base):
             continue
+        if local is None and base is not None and target is not None:
+            notes.append(f"{rel}: you had deleted it; restored because a merge changed it")
         edited = local is not None and local != base
         if edited and target is not None and base is not None and local is not None:
             merged = _merge(cfg, base, target, local, rel)
             if merged is not None:
-                _write(path, merged)
+                _write(path, _as_private_as(merged, local))
                 notes.append(f"{rel}: merged with your local edits")
                 continue
         if edited and local is not None:
@@ -325,7 +339,7 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(in_way, saved)
             notes.append(f"{in_way.relative_to(root)}: was in the way; moved to {saved}")
-        _write(path, target)
+        _write(path, _as_private_as(target, local))
     return notes
 
 
@@ -385,6 +399,25 @@ def unlink_removed(cfg: Config, removed: set[str]) -> None:
             target.unlink()
 
 
+def unlink_checkout(cfg: Config, checkout: Path, applied: str) -> list[str]:
+    """Remove links in ~ that still lead into the checkout, for files that are not live.
+
+    Such a link would let the checkout, which agents can write, keep deciding what runs. The
+    candidates are every path the package ever had, and what the checkout holds now.
+    """
+    past = _git(cfg, "log", "-z", "--no-renames", "--name-only", "--format=", applied, "--", f"{PACKAGE}/").decode().split("\0")
+    root = checkout / PACKAGE
+    rels = {path.strip("\n").removeprefix(f"{PACKAGE}/") for path in past if path.strip("\n")}
+    rels |= {str(Path(folder, name).relative_to(root)) for folder, _, names in os.walk(root) for name in names}
+    notes = []
+    for rel in sorted(rels):
+        target = cfg.home / rel
+        if target.is_symlink() and Path(os.path.normpath(target.parent / os.readlink(target))) == root / rel:
+            target.unlink()
+            notes.append(f"~/{rel}: removed its link to the checkout, because it is not a live file")
+    return notes
+
+
 # --- state ---
 
 
@@ -429,6 +462,8 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     out.notes += update_live(cfg, old, new, backup)
     unlink_removed(cfg, old.keys() - new.keys())
     out.notes += link_home(cfg, backup, checkout)
+    if checkout is not None:
+        out.notes += unlink_checkout(cfg, checkout, out.applied)
     own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
     if own is not None:
         _write(cfg.base / "apply-merged.py", own)
@@ -469,10 +504,9 @@ def checkout_head(checkout: Path, branch: str) -> str | None:
     return None
 
 
-def _checkout_files(checkout: Path) -> dict[str, Entry]:
-    """Read what a checkout's package holds now, committed or not."""
+def _package_files(root: Path) -> dict[str, Entry]:
+    """Read what a package folder holds now, committed or not."""
     files = {}
-    root = checkout / PACKAGE
     for folder, _, names in os.walk(root):
         for name in names:
             path = Path(folder, name)
@@ -491,11 +525,14 @@ def _printable(text: str) -> str:
 
 
 def describe_edits(known: dict[str, Entry], local: dict[str, Entry]) -> str:
-    """Return a diff of every local file that differs from the commit it is based on."""
+    """Return a diff of every local file that differs from the commit, deleted ones included."""
     parts = []
-    for rel in sorted(local):
-        old, new = known.get(rel), local[rel]
+    for rel in sorted(known.keys() | local.keys()):
+        old, new = known.get(rel), local.get(rel)
         if old == new:
+            continue
+        if new is None:
+            parts.append(f"\n=== {rel} (deleted, stays deleted)\n")
             continue
         label = "changed" if old else "not in the repo"
         parts.append(f"\n=== {rel} ({label}, mode {new.mode})\n")
@@ -521,8 +558,9 @@ def install(
     """Set up the job: copy what is live now, then do a first pass over it.
 
     An agent can write the checkout, so its commit and its local edits go live only once
-    ``confirm`` has been shown them. An install that failed part way can be run again: it
-    carries on from the live tree.
+    ``confirm`` has been shown them. The live tree is then replaced by exactly what was shown;
+    one that was already there is moved to the backup folder. An install that failed part way
+    can be run again: it carries on from the live tree, and shows and asks again.
     """
     state_file = cfg.base / "state.json"
     if state_file.exists() and _load_state(cfg, installing=True).get("installed"):
@@ -531,22 +569,33 @@ def install(
         raise ApplyError(f"{checkout} is not a dotfiles checkout")
     cfg.base.mkdir(parents=True, exist_ok=True)
     cfg.base.chmod(0o700)
-    if not state_file.exists():
-        tip = fetch(cfg)
-        base = checkout_head(checkout, cfg.branch)
-        if base is None or not is_ancestor(cfg, base, tip):
+    if state_file.exists():
+        base, source = str(_load_state(cfg, installing=True)["applied"]), cfg.live
+    else:
+        tip, head, source = fetch(cfg), checkout_head(checkout, cfg.branch), checkout
+        if head is None or not is_ancestor(cfg, head, tip):
             raise ApplyError(f"the {cfg.branch} branch of {checkout} is not on GitHub's {cfg.branch}; update it first")
+        base = head
         first = last_approved(cfg, base, tip, approve, set())
         if not {SELF.removeprefix(f"{PACKAGE}/"), TIMER.removeprefix(f"{PACKAGE}/")} <= tree(cfg, first.applied).keys():
             raise ApplyError(f"the apply job itself is not on an approved commit yet ({first.why or 'merge its pull request first'})")
-        known, local = tree(cfg, base), _checkout_files(checkout)
-        subject = _printable(_git(cfg, "log", "-1", "--format=%s", base).decode(errors="replace").strip())
-        edits = describe_edits(known, local) or "\nNo local edits.\n"
-        if not confirm(f"{edits}\nStarting point: {base[:12]} ({subject}), with the local edits above."):
-            raise ApplyError("not confirmed, so nothing was changed")
-        for rel, entry in {**known, **local}.items():
-            _write(cfg.live / PACKAGE / rel, entry)
-        _save_json(state_file, {"applied": base, "accepted": [], "installed": False})
+    local = _package_files(source / PACKAGE)
+    subject = _printable(_git(cfg, "log", "-1", "--format=%s", base).decode(errors="replace").strip())
+    edits = describe_edits(tree(cfg, base), local) or "\nNo local edits.\n"
+    if not confirm(f"{edits}\nStarting point: {base[:12]} ({subject}), with the local edits above."):
+        raise ApplyError("not confirmed, so nothing was changed")
+    # Built where agents cannot write, so nothing can be slipped in before it goes live.
+    with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
+        staged = Path(folder, "live")
+        (staged / PACKAGE).mkdir(parents=True)
+        for rel, entry in local.items():
+            _write(staged / PACKAGE / rel, entry)
+        if cfg.live.is_symlink() or cfg.live.exists():
+            backup = cfg.home / ".dotfiles-backup" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            _set_aside(cfg, cfg.live, backup)
+        cfg.live.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(staged, cfg.live)
+    _save_json(state_file, {"applied": base, "accepted": [], "installed": False})
     out = run_pass(cfg, approve, checkout=checkout, reload=systemctl)
     systemctl("daemon-reload")
     systemctl("enable", "--now", "apply-merged.timer")
