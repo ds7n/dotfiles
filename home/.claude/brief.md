@@ -17,11 +17,11 @@ List everything the work will touch: repos, credentials, hosts, devices, tools, 
 A step that can only be proven live needs a harmless trial mode and a pass mark in the brief. Any other unproven step means the brief is not ready to approve.
 
 ## 3. Approval
-Show the brief (a longer one goes in the project's decision docs) and ask for approval once. When the user approves, write this on its own line in the reply, then start:
+Show the brief (a longer one goes in the project's decision docs) and ask for approval once. When the user approves, run this as a command of its own, then start:
 
-    BRIEF APPROVED: <slug>
+    echo "BRIEF APPROVED: <slug>"
 
-This arms the stop check for the session. If a new session continues approved work, write the line again there. Never write it without the user's approval.
+This arms the stop check for the session. It has to be a command: text written between tool calls may not be stored word for word. The slug is letters, digits, `.`, `_` and `-`. If a new session continues approved work, run it again there. Never run it without the user's approval.
 
 ## 4. Execution (agent, alone)
 Approval covers everything through shipped and verified: commits, PRs, merges, TestFlight and test builds, installs, branch and worktree cleanup. Don't ask about these and don't offer them as a next step.
