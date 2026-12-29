@@ -308,11 +308,16 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
     # Removals first: a folder may be turning into a file, or a file into a folder.
     for rel in sorted(old.keys() | new.keys(), key=lambda rel: (rel in new, rel)):
         path = root / rel
-        base, target, local = old.get(rel), new.get(rel), _read(path)
+        base, target = old.get(rel), new.get(rel)
         # Unchanged upstream: whatever you did to it stays, deleting it included.
-        if target in (local, base):
+        if base == target:
             continue
-        if local is None and base is not None and target is not None:
+        # Never read, write or delete through a folder that is really a link to elsewhere.
+        blocked = _blocked(root, rel)
+        local = None if blocked else _read(path)
+        if local == target:
+            continue
+        if blocked is None and local is None and base is not None and target is not None:
             notes.append(f"{rel}: you had deleted it; restored because a merge changed it")
         edited = local is not None and local != base
         if edited and target is not None and base is not None and local is not None:
@@ -333,7 +338,7 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
                 parent.rmdir()
             continue
         # Only files of yours that the repo does not track can still be in the way.
-        in_way = _blocked(root, rel) or (path if path.is_dir() and not path.is_symlink() else None)
+        in_way = blocked or (path if path.is_dir() and not path.is_symlink() else None)
         if in_way is not None:
             saved = backup / "live" / in_way.relative_to(root)
             saved.parent.mkdir(parents=True, exist_ok=True)
@@ -346,13 +351,16 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
 # --- links from ~ ---
 
 
-def _live_files(cfg: Config) -> Iterator[str]:
-    root = cfg.live / PACKAGE
+def _walk(root: Path) -> Iterator[str]:
+    """Yield every file and link under a folder. A link to a folder counts as one entry."""
     for folder, dirs, names in os.walk(root):
         dirs.sort()
         for name in sorted([*names, *(d for d in dirs if Path(folder, d).is_symlink())]):
-            if not name.startswith(".apply-"):
-                yield str(Path(folder, name).relative_to(root))
+            yield str(Path(folder, name).relative_to(root))
+
+
+def _live_files(cfg: Config) -> Iterator[str]:
+    return (rel for rel in _walk(cfg.live / PACKAGE) if not PurePosixPath(rel).name.startswith(".apply-"))
 
 
 def _set_aside(cfg: Config, path: Path, backup: Path) -> str:
@@ -385,6 +393,9 @@ def link_home(cfg: Config, backup: Path, checkout: Path | None = None) -> list[s
                 notes.append(_set_aside(cfg, target, backup))
         elif target.is_dir() and not any(target.iterdir()):
             target.rmdir()
+        elif target.is_dir() and source.is_dir():
+            notes.append(f"~/{rel}: not linked, because a folder with files in it is there")
+            continue
         elif target.exists():
             notes.append(_set_aside(cfg, target, backup))
         _write(target, Entry("120000", str(source).encode()))
@@ -408,7 +419,8 @@ def unlink_checkout(cfg: Config, checkout: Path, applied: str) -> list[str]:
     past = _git(cfg, "log", "-z", "--no-renames", "--name-only", "--format=", applied, "--", f"{PACKAGE}/").decode().split("\0")
     root = checkout / PACKAGE
     rels = {path.strip("\n").removeprefix(f"{PACKAGE}/") for path in past if path.strip("\n")}
-    rels |= {str(Path(folder, name).relative_to(root)) for folder, _, names in os.walk(root) for name in names}
+    rels |= set(_walk(root))
+    rels |= {str(parent) for rel in rels for parent in PurePosixPath(rel).parents[:-1]}
     notes = []
     for rel in sorted(rels):
         target = cfg.home / rel
@@ -507,15 +519,13 @@ def checkout_head(checkout: Path, branch: str) -> str | None:
 def _package_files(root: Path) -> dict[str, Entry]:
     """Read what a package folder holds now, committed or not."""
     files = {}
-    for folder, _, names in os.walk(root):
-        for name in names:
-            path = Path(folder, name)
-            rel = str(path.relative_to(root))
-            if _is_placeholder(path) or any(fnmatch.fnmatchcase(f"/{rel}", glob) for glob in SKIP_LOCAL):
-                continue
-            entry = _read(path)
-            if entry is not None:
-                files[rel] = entry
+    for rel in _walk(root):
+        path = root / rel
+        if _is_placeholder(path) or any(fnmatch.fnmatchcase(f"/{rel}", glob) for glob in SKIP_LOCAL):
+            continue
+        entry = _read(path)
+        if entry is not None:
+            files[rel] = entry
     return files
 
 

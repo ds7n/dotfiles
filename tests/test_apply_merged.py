@@ -24,6 +24,7 @@ SETTINGS = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
 
 class ApplyMerged(unittest.TestCase):
     def setUp(self) -> None:
+        self.addCleanup(os.umask, os.umask(0o022))
         self.dir = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.up = self.dir / "upstream"
@@ -208,6 +209,24 @@ class ApplyMerged(unittest.TestCase):
         self.assertEqual(left, [])
         self.assertTrue((self.home / ".mine").is_symlink())
         self.assertTrue((self.checkout / "home/.tmux.conf").exists())
+
+    def test_linked_folder_in_the_checkout_is_shown_and_goes_live_as_a_link(self) -> None:
+        alias = self.checkout / "home/.config/alias"
+        alias.symlink_to("systemd")
+        (self.home / ".config/alias").symlink_to(alias)
+        self.install()
+        self.assertIn("=== .config/alias (not in the repo, mode 120000)\n@@ -0,0 +1 @@\n+systemd\n", self.shown[0])
+        self.assertEqual(os.readlink(self.home / ".config/alias"), str(self.live / ".config/alias"))
+        self.assertEqual(os.readlink(self.live / ".config/alias"), "systemd")
+
+    def test_folder_link_into_the_checkout_does_not_survive_install(self) -> None:
+        self.commit({".gone/a": "x"})
+        base = self.commit({".gone/a": None})
+        (self.checkout / ".git/refs/heads/main").write_text(base + "\n")
+        (self.checkout / "home/.gone").mkdir()
+        (self.home / ".gone").symlink_to(self.checkout / "home/.gone")
+        self.install()
+        self.assertFalse((self.home / ".gone").is_symlink())
 
     def test_without_a_terminal_the_answer_is_no(self) -> None:
         with mock.patch.object(am.sys, "stdin") as stdin, mock.patch("builtins.print"), mock.patch("builtins.input", return_value="y") as typed:
@@ -427,6 +446,21 @@ class ApplyMerged(unittest.TestCase):
         self.run_pass()
         self.assertEqual((self.home / ".claude/themes/t.json").read_text(), "{}")
         self.assertEqual((other / "t.json").read_text(), "foreign")
+
+    def test_nothing_is_changed_through_a_linked_folder(self) -> None:
+        self.install()
+        (self.home / ".claude/state").write_text("precious")
+        other = self.dir / "other"
+        (self.live / ".claude").rename(other)
+        (self.live / ".claude").symlink_to(other)
+        self.commit({".claude/CLAUDE.md": None})
+        self.assertEqual(self.run_pass().notes, ["~/.claude: not linked, because a folder with files in it is there"])
+        self.assertEqual((other / "CLAUDE.md").read_text(), "rules\n")
+        self.assertEqual((self.home / ".claude/state").read_text(), "precious")
+        self.commit({".claude/settings.json": "{}"})
+        self.run_pass()
+        self.assertEqual(json.loads((other / "settings.json").read_text()), SETTINGS)
+        self.assertEqual((self.home / ".claude/settings.json").read_text(), "{}")
 
     # Links
     def test_folder_becomes_a_file_and_back(self) -> None:
