@@ -175,7 +175,7 @@
       "Edit(/tmp/**)",
       "Edit(data/**)",
       "WebSearch",
-      "WebFetch(domain:*)",
+      "WebFetch",
       "Bash(gh pr create:*)"
     ],
     "deny": [
