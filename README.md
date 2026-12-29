@@ -22,9 +22,35 @@ cd ~/dotfiles && ./install.sh
 
 Preview without changing anything: `./install.sh -n`
 
+## Merged changes go live by themselves
+
+On a machine with the `apply-merged` job, `~` links into `~/.local/share/dotfiles-live`, not
+into a checkout. Every two minutes the job fetches `main` and applies commits whose pull
+request **you** merged (theme and display data need no approval). It stops at the first
+commit you did not merge.
+
+| To... | Do |
+|---|---|
+| Set it up, once | `python3 -I home/.config/systemd/apply-merged.py install -c <checkout ~ links into now>` (shows the checkout's local edits and asks before anything goes live) |
+| See its state | `python3 -I ~/.ssh/apply-merged/apply-merged.py status` |
+| Approve a commit it refused | `python3 -I ~/.ssh/apply-merged/apply-merged.py accept <sha>` |
+
+Editing `~/.tmux.conf` and friends still works at once. Such local edits are kept and merged
+with later changes, and a file you delete from the live folder stays deleted; if they conflict, the merged version wins and yours is saved in
+`~/.ssh/apply-merged/backup/`. Don't run `install.sh` on such a machine: it links `~` back to the checkout.
+
+## Agents
+
+- `~/.claude/brief.md`: how work goes from intent to shipped, and when an agent may stop.
+- `inbox`: what agents in any project are waiting on you for.
+- `claude` and `codex` start through cred-steward when it is installed, so each session has
+  the same access. `command claude` starts without it.
+- `python3 ~/.claude/hooks/stop-check.py report`: how often the stop check would have sent an
+  agent back to work. It only watches (`-m observe` in `settings.json`) until set to `enforce`.
+
 ## Day to day
 
-Files in `~` are links into this repo, so editing `~/.bashrc` edits
+Without that job, files in `~` are links into this repo, so editing `~/.bashrc` edits
 `home/.bashrc`. Commit and push when you like; there is no save step.
 
 | To... | Do |
@@ -35,7 +61,7 @@ Files in `~` are links into this repo, so editing `~/.bashrc` edits
 | Machine-specific git settings | `~/.gitconfig.local` (included last, untracked) |
 | Remove all links | `stow -D -d ~/dotfiles -t ~ home` |
 | Test the PR merge guard hook | `bash tests/guard-pr-merge.test.sh home/.claude/hooks/guard-pr-merge.sh` |
-| Give Claude Code or Codex secrets they can use but not read | [cred-steward](https://github.com/ds7n/cred-steward) (separate repo) |
+| Give Claude Code or Codex secrets they can use but not read | cred-steward(https://github.com/ds7n/cred-steward) (separate repo) |
 
 ## Layout
 

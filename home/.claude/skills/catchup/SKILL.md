@@ -34,6 +34,8 @@ Find the resume state in `/sync`'s order, using whichever exist:
 
 Also read: the rest of `TODO.md` (open items), the newest `docs/decisions/*-impl.md` (in-flight implementation logs), and `plans/` files modified in the last two weeks.
 
+4. Items waiting on the user: `~/.claude/inbox/*.md` for this project. For dotfiles also `~/.local/state/apply-merged/status.json`: report `ok: false` with its reason.
+
 Everything written is a **claim**, including memory. Step 3 checks claims against live state.
 
 ## 3. Read the live state
