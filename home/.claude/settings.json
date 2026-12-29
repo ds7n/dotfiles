@@ -286,7 +286,6 @@
     "defaultMode": "auto",
     "disableBypassPermissionsMode": "disable"
   },
-  "model": "claude-opus-5-5",
   "hooks": {
     "PreToolUse": [
       {
@@ -294,7 +293,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 $HOME/.claude/hooks/rewrite-inline-python.py",
+            "command": "python3 -I $HOME/.claude/hooks/rewrite-inline-python.py",
             "timeout": 5,
             "statusMessage": "Checking inline Python..."
           }
@@ -305,7 +304,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 $HOME/.claude/hooks/fix-tmp-paths.py",
+            "command": "python3 -I $HOME/.claude/hooks/fix-tmp-paths.py",
             "timeout": 5,
             "statusMessage": "Checking Write path..."
           }
@@ -346,13 +345,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 $HOME/.claude/hooks/strip-emdash.py",
+            "command": "python3 -I $HOME/.claude/hooks/strip-emdash.py",
             "timeout": 5,
             "statusMessage": "Stripping em-dashes..."
-          },
-          {
-            "type": "command",
-            "command": "case \"$TOOL_INPUT_FILE_PATH\" in *.py) ruff format \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null ;; *.js|*.ts|*.jsx|*.tsx|*.html|*.css|*.json|*.yaml|*.yml) prettier --write \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null ;; *.go) gofmt -w \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null ;; *.rs) rustfmt \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null ;; *.sh|*.bash) shfmt -w \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null ;; *.toml) taplo fmt \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null ;; esac"
           },
           {
             "type": "command",
@@ -391,7 +386,18 @@
     "allowUnsandboxedCommands": false,
     "network": {
       "allowedDomains": [
-        "*"
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "raw.githubusercontent.com",
+        "crates.io",
+        "index.crates.io",
+        "static.crates.io",
+        "static.rust-lang.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "registry.npmjs.org"
       ],
       "tlsTerminate": {}
     },
@@ -442,10 +448,7 @@
     },
     "credentials": {
       "allowPlaintextInject": true
-    },
-    "excludedCommands": [
-      "docker compose *"
-    ]
+    }
   },
   "feedbackDrafts": "off",
   "spinnerTipsEnabled": false,
