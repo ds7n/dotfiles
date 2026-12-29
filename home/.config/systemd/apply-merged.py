@@ -11,7 +11,7 @@ One pass:
      GitHub says the owner merged its pull request. Stop at the first that does not.
   3. Bring the live tree (~/.local/share/dotfiles-live) to the last approved commit.
      Local edits there are kept, merged three ways; on a conflict the merged version wins
-     and the local copy is saved in ~/.dotfiles-backup.
+     and the local copy is saved in ~/.ssh/apply-merged/backup.
   4. Link the live files into ~ and write a status file agents can read.
 
 Commands: run (default), install, status, accept SHA. Standard library only.
@@ -79,6 +79,10 @@ class Config:
     @property
     def base(self) -> Path:
         return self.home / ".ssh/apply-merged"
+
+    def backup(self) -> Path:
+        """A new backup folder. In ``base``, since a link planted in one could redirect a save."""
+        return self.base / "backup" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
     @property
     def live(self) -> Path:
@@ -194,6 +198,8 @@ def merged_by_owner(cfg: Config, sha: str) -> tuple[bool, str]:
 def last_approved(cfg: Config, applied: str, tip: str, approve: Approver, accepted: set[str]) -> Outcome:
     """Walk the commits after ``applied`` and stop at the first one that is not approved."""
     out = Outcome(applied)
+    if applied not in _git(cfg, "rev-list", "--first-parent", tip).decode().split():
+        raise ApplyError(f"{applied[:12]} is not on the main line of {cfg.branch}, so going on could undo approved changes")
     for sha in _git(cfg, "rev-list", "--reverse", "--first-parent", f"{applied}..{tip}").decode().split():
         changed = _git(cfg, "diff-tree", "-r", "-z", "--no-renames", "--name-only", f"{sha}^", sha).decode().split("\0")
         if any(is_guarded(path) for path in changed if path) and sha not in accepted:
@@ -281,6 +287,16 @@ def _blocked(root: Path, rel: str) -> Path | None:
     return None
 
 
+def _save_path(backup: Path, rel: Path | str) -> Path:
+    """Return a free path for ``rel`` in a backup, never one behind a link saved earlier."""
+    root, number = backup, 1
+    while _blocked(root, str(rel)) or os.path.lexists(root / rel):
+        number += 1
+        root = backup.with_name(f"{backup.name}-{number}")
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    return root / rel
+
+
 def adopt_edits(cfg: Config) -> list[str]:
     """Take in edits saved over a link in ~.
 
@@ -327,8 +343,9 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
                 notes.append(f"{rel}: merged with your local edits")
                 continue
         if edited and local is not None:
-            _write(backup / "live" / rel, local)
-            notes.append(f"{rel}: your local edits conflicted; saved in {backup / 'live' / rel}")
+            saved = _save_path(backup, f"live/{rel}")
+            _write(saved, local)
+            notes.append(f"{rel}: your local edits conflicted; saved in {saved}")
         if target is None:
             if local is not None:
                 path.unlink()
@@ -340,8 +357,7 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
         # Only files of yours that the repo does not track can still be in the way.
         in_way = blocked or (path if path.is_dir() and not path.is_symlink() else None)
         if in_way is not None:
-            saved = backup / "live" / in_way.relative_to(root)
-            saved.parent.mkdir(parents=True, exist_ok=True)
+            saved = _save_path(backup, f"live/{in_way.relative_to(root)}")
             shutil.move(in_way, saved)
             notes.append(f"{in_way.relative_to(root)}: was in the way; moved to {saved}")
         _write(path, _as_private_as(target, local))
@@ -364,8 +380,7 @@ def _live_files(cfg: Config) -> Iterator[str]:
 
 
 def _set_aside(cfg: Config, path: Path, backup: Path) -> str:
-    saved = backup / path.relative_to(cfg.home)
-    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved = _save_path(backup, path.relative_to(cfg.home))
     shutil.move(path, saved)
     return f"~/{path.relative_to(cfg.home)}: moved to {saved}"
 
@@ -468,7 +483,7 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     applied = state["applied"]
     out = last_approved(cfg, applied, fetch(cfg), approve, set(state.get("accepted", [])))
     old, new = tree(cfg, applied), tree(cfg, out.applied)
-    backup = cfg.home / ".dotfiles-backup" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = cfg.backup()
     if checkout is None:  # During install, a file in ~ was never one of our links.
         out.notes += adopt_edits(cfg)
     out.notes += update_live(cfg, old, new, backup)
@@ -496,6 +511,10 @@ def write_status(cfg: Config, *, out: Outcome | None = None, error: str | None =
         status |= {"applied": out.applied, "waiting": out.waiting, "why": out.why, "notes": out.notes}
         if out.waiting:
             status["ok"] = False
+    blocked = _blocked(cfg.home, str(cfg.status.relative_to(cfg.home)))
+    if blocked is not None:  # A link here could aim the report at a protected folder.
+        print(f"apply-merged: no status written, because {blocked} is not a real folder", file=sys.stderr)
+        return
     _save_json(cfg.status, status)
 
 
@@ -601,8 +620,7 @@ def install(
         for rel, entry in local.items():
             _write(staged / PACKAGE / rel, entry)
         if cfg.live.is_symlink() or cfg.live.exists():
-            backup = cfg.home / ".dotfiles-backup" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            _set_aside(cfg, cfg.live, backup)
+            _set_aside(cfg, cfg.live, cfg.backup())
         cfg.live.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(staged, cfg.live)
     _save_json(state_file, {"applied": base, "accepted": [], "installed": False})

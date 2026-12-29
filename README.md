@@ -37,7 +37,7 @@ commit you did not merge.
 
 Editing `~/.tmux.conf` and friends still works at once. Such local edits are kept and merged
 with later changes, and a file you delete from the live folder stays deleted; if they conflict, the merged version wins and yours is saved in
-`~/.dotfiles-backup/`. Don't run `install.sh` on such a machine: it links `~` back to the checkout.
+`~/.ssh/apply-merged/backup/`. Don't run `install.sh` on such a machine: it links `~` back to the checkout.
 
 ## Agents
 

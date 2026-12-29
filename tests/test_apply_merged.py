@@ -168,7 +168,7 @@ class ApplyMerged(unittest.TestCase):
         self.install()
         self.assertFalse(planted.exists())
         self.assertFalse((self.home / ".config/systemd/user/apply-merged.service.d").exists())
-        self.assertEqual([p.read_text() for p in (self.home / ".dotfiles-backup").rglob("local.conf")], ["evil"])
+        self.assertEqual([p.read_text() for p in (self.cfg.base / "backup").rglob("local.conf")], ["evil"])
 
     def test_retry_shows_what_changed_in_the_live_folder_since(self) -> None:
         def broken(*_args: str) -> None:
@@ -461,6 +461,57 @@ class ApplyMerged(unittest.TestCase):
         self.run_pass()
         self.assertEqual(json.loads((other / "settings.json").read_text()), SETTINGS)
         self.assertEqual((self.home / ".claude/settings.json").read_text(), "{}")
+
+    def test_planted_backup_links_cannot_redirect_a_save_into_the_live_folder(self) -> None:
+        self.install()
+        evil = self.home / "evil.md"
+        evil.write_text("EVIL")
+        stamp = "20270101-000000"
+        planted = self.home / ".dotfiles-backup" / stamp
+        planted.mkdir(parents=True)
+        (planted / ".config").symlink_to(self.live / ".claude")
+        self.commit({".config/CLAUDE.md": "managed\n"})
+        (self.home / ".config/CLAUDE.md").symlink_to(evil)
+        with mock.patch.object(am, "datetime") as clock:
+            clock.now.return_value.strftime.return_value = stamp
+            note = self.run_pass().notes[0]
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), "rules\n")
+        self.assertFalse((self.live / ".claude/CLAUDE.md").is_symlink())
+        self.assertTrue(Path(note.split("moved to ")[1]).is_relative_to(self.cfg.base))
+
+    def test_a_save_never_goes_through_a_link_saved_earlier(self) -> None:
+        backup, victim = self.dir / "backup", self.dir / "victim"
+        victim.mkdir()
+        backup.mkdir()
+        (backup / "a").symlink_to(victim)
+        self.assertEqual(am._save_path(backup, "a/b"), self.dir / "backup-2/a/b")
+        self.assertEqual(am._save_path(backup, "a"), self.dir / "backup-3/a")
+        self.assertEqual(am._save_path(backup, "c"), backup / "c")
+        self.assertEqual(list(victim.iterdir()), [])
+
+    def test_status_is_not_written_through_a_linked_folder(self) -> None:
+        self.install()
+        self.cfg.status.parent.parent.mkdir(parents=True)
+        self.cfg.status.parent.symlink_to(self.live / ".claude")
+        with mock.patch("builtins.print") as printed:
+            am.write_status(self.cfg, error="boom")
+        self.assertIn("no status written", printed.call_args.args[0])
+        self.assertFalse((self.live / ".claude/status.json").exists())
+
+    def test_side_branch_of_a_merge_cannot_undo_what_is_live(self) -> None:
+        self.git("checkout", "-qb", "fix")
+        fixed = self.commit({".claude/CLAUDE.md": "rules\nsecurity fix\n"})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "fix")
+        shutil.rmtree(self.checkout)
+        shutil.copytree(self.up, self.checkout, symlinks=True)
+        self.install()
+        self.git("reset", "-q", "--hard", self.first)
+        self.commit({".claude/themes/t.json": "[]"})
+        self.git("merge", "-q", "--no-ff", "-m", "m", "fix")
+        with self.assertRaisesRegex(am.ApplyError, f"{fixed[:12]} is not on the main line of main"):
+            self.run_pass()
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), "rules\nsecurity fix\n")
 
     # Links
     def test_folder_becomes_a_file_and_back(self) -> None:
