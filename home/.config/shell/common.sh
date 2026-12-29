@@ -105,6 +105,35 @@ venvinit() {                              # create + activate .venv named after 
         && python3 -m pip install --upgrade pip
 }
 
+# Start agents through cred-steward, so every session has the same GitHub access whatever
+# folder it starts in. Maintenance subcommands and calls from inside a session go straight
+# to the program. To start without it: `command claude`.
+_agent_start() {
+    local _agent="$1"; shift
+    if [ -n "${CLAUDECODE:-}${CRED_STEWARD_REDACT_NAMES:-}" ] || ! command -v cred-steward >/dev/null 2>&1; then
+        command "$_agent" "$@"; return
+    fi
+    case "$_agent:${1:-}" in
+        claude:accept-program|claude:attach|claude:auth|claude:auto-mode|claude:doctor|claude:gateway|claude:import|claude:install|claude:logs|claude:mcp|claude:plugin|claude:plugins|claude:purge|claude:rm|claude:setup-token|claude:stop|claude:kill|claude:update|claude:upgrade|*:-h|*:--help|*:-v|*:-V|*:--version)
+            command "$_agent" "$@" ;;
+        codex:login|codex:logout|codex:mcp|codex:plugin|codex:completion|codex:update|codex:doctor|codex:sandbox|codex:debug|codex:archive|codex:delete|codex:unarchive|codex:migrate-*|codex:features|codex:help)
+            command "$_agent" "$@" ;;
+        *) command cred-steward "$_agent" "$@" ;;
+    esac
+}
+claude() { _agent_start claude "$@"; }
+codex()  { _agent_start codex "$@"; }
+
+inbox() {                                 # what agents in any project are waiting on you for
+    if ! find "$HOME/.claude/inbox" -name '*.md' -type f 2>/dev/null | grep -q .; then
+        echo "Nothing is waiting on you."; return
+    fi
+    find "$HOME/.claude/inbox" -name '*.md' -type f | sort | while IFS= read -r _item; do
+        printf '\033[33m%s\033[0m\n' "$(basename "$_item" .md)"
+        sed 's/^/  /' "$_item"
+    done
+}
+
 # Desktop notification when a long command finishes: `sleep 10; alert`
 if command -v notify-send >/dev/null 2>&1; then
     alert() { notify-send --urgency=low "$(fc -ln -1 | sed 's/[;&|][[:space:]]*alert$//')"; }

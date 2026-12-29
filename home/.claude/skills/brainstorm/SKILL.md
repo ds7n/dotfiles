@@ -31,7 +31,7 @@ Adaptive. Gentle while the user is exploring (surface assumptions, "have you con
 4. **Challenge the framing.** Once, deliberately: restate the problem a different way, name assumptions the user hasn't said out loud, ask whether the obvious solution is solving the right problem.
 5. **Walk the decision tree.** Most load-bearing decisions first; resolve dependencies in order. At each real fork offer 2-3 approaches with tradeoffs and your lean.
 6. **Final review.** Present the full draft (not section by section) and ask what's wrong or missing.
-7. **Handoff.** Suggest whatever next step fits: `/critique` or `/council` on the doc, a plan, or simply done. Don't force one.
+7. **Handoff.** If the topic is something to build, the doc becomes the brief: follow `~/.claude/brief.md` (readiness, then one request for approval). Otherwise suggest `/critique` or `/council` on the doc, or simply done.
 
 The user can say "write it up" at any point: finish the doc with what's decided and move everything unresolved into Open questions.
 

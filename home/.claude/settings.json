@@ -12,6 +12,9 @@
   },
   "includeCoAuthoredBy": false,
   "permissions": {
+    "additionalDirectories": [
+      "~/proj"
+    ],
     "allow": [
       "Bash(ls:*)",
       "Bash(cat:*)",
@@ -224,7 +227,6 @@
       "Bash(git reset --hard:*)",
       "Bash(git clean -f:*)",
       "Bash(git clean -fd:*)",
-      "Bash(git branch -D:*)",
       "Bash(gh repo delete:*)",
       "Bash(gh release delete:*)",
       "Bash(gh secret:*)",
@@ -237,6 +239,7 @@
       "Edit(~/.config/claude/**)",
       "Edit(~/proj/dotfiles/home/.local/bin/**)",
       "Edit(~/proj/dotfiles/home/.claude/hooks/**)",
+      "Edit(~/.local/share/dotfiles-live/**)",
       "Edit(~/.claude/hooks/**)",
       "Edit(~/proj/dotfiles/home/.claude/statusline.sh)",
       "Edit(~/.claude/statusline.sh)",
@@ -324,6 +327,16 @@
             "command": "~/.claude/hooks/guard-pr-merge.sh"
           }
         ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I $HOME/.claude/hooks/stop-check.py -m observe",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -345,6 +358,17 @@
             "command": "$HOME/.claude/hooks/test-lint.sh",
             "timeout": 10,
             "statusMessage": "Linting tests..."
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I $HOME/.claude/hooks/stop-check.py -m observe",
+            "timeout": 10
           }
         ]
       }
@@ -399,6 +423,7 @@
         "~/.config/op",
         "~/.config/claude",
         "~/.ssh",
+        "~/.local/share/dotfiles-live",
         "~/proj/dotfiles/home/.config/systemd"
       ],
       "denyRead": [

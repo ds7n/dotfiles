@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply dotfiles the owner merged on GitHub (one pass)
+ConditionPathExists=%h/.ssh/apply-merged/state.json
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The job's own copy, where agents can't write; it updates itself from approved commits.
+ExecStart=/usr/bin/python3 -I %h/.ssh/apply-merged/apply-merged.py run
+TimeoutStartSec=5min
+Nice=10

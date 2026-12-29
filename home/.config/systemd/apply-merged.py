@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Apply merged dotfiles: what the user merged on GitHub goes live here, nothing else does.
+
+A systemd user timer runs this outside every agent sandbox. It keeps its own code, state
+and git data in ~/.ssh/apply-merged, which agents can neither read nor write, and never
+runs git inside a checkout an agent can write (its .git/config could run code).
+
+One pass:
+  1. Fetch the default branch.
+  2. Walk the new commits in order. A commit that touches a guarded file counts only if
+     GitHub says the owner merged its pull request. Stop at the first that does not.
+  3. Bring the live tree (~/.local/share/dotfiles-live) to the last approved commit.
+     Local edits there are kept, merged three ways; on a conflict the merged version wins
+     and the local copy is saved in ~/.dotfiles-backup.
+  4. Link the live files into ~ and write a status file agents can read.
+
+Commands: run (default), install, status, accept SHA. Standard library only.
+"""
+
+import argparse
+import fcntl
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+PACKAGE = "home"
+SELF = f"{PACKAGE}/.config/systemd/apply-merged.py"
+UNITS = f"{PACKAGE}/.config/systemd/"
+# Everything under home/ goes live, and most of it can run code or steer an agent. So all
+# of it is guarded except plain data files.
+UNGUARDED = (
+    f"{PACKAGE}/.claude/themes/*.json",
+    f"{PACKAGE}/.config/bat/config",
+    f"{PACKAGE}/.config/btop/*",
+    f"{PACKAGE}/.config/glow/*",
+    f"{PACKAGE}/.config/tailspin/*",
+)
+SKIP_LOCAL = ("*/.cc-writes/*", "*/settings.local.json", "*/__pycache__/*")
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+class ApplyError(Exception):
+    """A pass could not finish; the message is fit for the status file."""
+
+
+@dataclass(frozen=True)
+class Config:
+    """Where things live.
+
+    Attributes:
+        home: The home folder to link into.
+        url: Clone URL of the dotfiles repo.
+        repo: ``owner/name`` on GitHub.
+        owner: The login whose merges count as approval.
+        branch: The default branch.
+    """
+
+    home: Path = field(default_factory=Path.home)
+    url: str = "https://github.com/ds7n/dotfiles.git"
+    repo: str = "ds7n/dotfiles"
+    owner: str = "ds7n"
+    branch: str = "main"
+
+    @property
+    def base(self) -> Path:
+        return self.home / ".ssh/apply-merged"
+
+    @property
+    def live(self) -> Path:
+        return self.home / ".local/share/dotfiles-live"
+
+    @property
+    def status(self) -> Path:
+        return self.home / ".local/state/apply-merged/status.json"
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One file in a commit: its git mode and content."""
+
+    mode: str
+    data: bytes
+
+
+@dataclass
+class Outcome:
+    """What one pass did."""
+
+    applied: str
+    waiting: str | None = None
+    why: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+Approver = Callable[[Config, str], tuple[bool, str]]
+
+
+# --- git, isolated from every config an agent could write ---
+
+
+def _git(cfg: Config, *args: str, ok: tuple[int, ...] = (0,)) -> bytes:
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(cfg.base),
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    done = subprocess.run(["git", "--git-dir", str(cfg.base / "dotfiles.git"), *args], capture_output=True, env=env, cwd="/")
+    if done.returncode not in ok:
+        raise ApplyError(f"git {args[0]} failed: {done.stderr.decode(errors='replace').strip()[:300]}")
+    return done.stdout
+
+
+def fetch(cfg: Config) -> str:
+    """Fetch the default branch and return its commit. A rewritten history is refused."""
+    if not (cfg.base / "dotfiles.git").is_dir():
+        _git(cfg, "init", "--quiet", "--bare")
+    ref = f"refs/heads/{cfg.branch}"
+    _git(cfg, "fetch", "--quiet", "--no-tags", cfg.url, f"{ref}:{ref}")
+    return _git(cfg, "rev-parse", ref).decode().strip()
+
+
+def is_ancestor(cfg: Config, sha: str, of: str) -> bool:
+    """Whether ``sha`` is a known commit on the history of ``of``."""
+    try:
+        _git(cfg, "merge-base", "--is-ancestor", sha, of)
+    except ApplyError:
+        return False
+    return True
+
+
+def tree(cfg: Config, sha: str) -> dict[str, Entry]:
+    """Return the package's files at a commit, by path inside the package."""
+    files: dict[str, Entry] = {}
+    for line in _git(cfg, "ls-tree", "-r", "-z", sha, f"{PACKAGE}/").split(b"\0"):
+        if not line:
+            continue
+        meta, path = line.split(b"\t", 1)
+        mode, kind, blob = meta.decode().split()
+        if kind != "blob":
+            raise ApplyError(f"{path.decode()} is a {kind}, not a file")
+        files[path.decode().removeprefix(f"{PACKAGE}/")] = Entry(mode, _git(cfg, "cat-file", "blob", blob))
+    return files
+
+
+# --- approval ---
+
+
+def is_guarded(path: str) -> bool:
+    """Whether a changed path needs the owner's merge. Files outside the package never go live."""
+    return path.startswith(f"{PACKAGE}/") and not any(fnmatch.fnmatchcase(path, glob) for glob in UNGUARDED)
+
+
+def _api(cfg: Config, path: str) -> Any:
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{cfg.repo}{path}",
+        headers={"User-Agent": "apply-merged", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise ApplyError(f"could not ask GitHub who merged: {error}") from error
+
+
+def merged_by_owner(cfg: Config, sha: str) -> tuple[bool, str]:
+    """Ask GitHub whether the owner merged the pull request that produced a commit."""
+    for pull in _api(cfg, f"/commits/{sha}/pulls"):
+        if pull.get("merge_commit_sha") != sha or not pull.get("merged_at"):
+            continue
+        detail = _api(cfg, f"/pulls/{int(pull['number'])}")
+        who = (detail.get("merged_by") or {}).get("login")
+        return who == cfg.owner, f"PR #{int(pull['number'])} was merged by {who}, not {cfg.owner}"
+    return False, "no merged pull request produced this commit"
+
+
+def last_approved(cfg: Config, applied: str, tip: str, approve: Approver, accepted: set[str]) -> Outcome:
+    """Walk the commits after ``applied`` and stop at the first one that is not approved."""
+    out = Outcome(applied)
+    for sha in _git(cfg, "rev-list", "--reverse", "--first-parent", f"{applied}..{tip}").decode().split():
+        changed = _git(cfg, "diff-tree", "-r", "-z", "--no-renames", "--name-only", f"{sha}^", sha).decode().split("\0")
+        if any(is_guarded(path) for path in changed if path) and sha not in accepted:
+            good, why = approve(cfg, sha)
+            if not good:
+                out.waiting, out.why = sha, why
+                return out
+        out.applied = sha
+    return out
+
+
+# --- the live tree ---
+
+
+def _read(path: Path) -> Entry | None:
+    if path.is_symlink():
+        return Entry("120000", os.readlink(path).encode())
+    if not path.is_file():
+        return None
+    return Entry("100755" if os.access(path, os.X_OK) else "100644", path.read_bytes())
+
+
+def _write(path: Path, entry: Entry) -> None:
+    """Replace a path atomically, never writing through a link that sits there."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".apply-")
+    temp = Path(name)
+    with os.fdopen(fd, "wb") as handle:
+        if entry.mode != "120000":
+            handle.write(entry.data)
+    if entry.mode == "120000":
+        temp.unlink()
+        temp.symlink_to(entry.data.decode())
+    else:
+        temp.chmod(0o755 if entry.mode == "100755" else 0o644)
+    temp.replace(path)
+
+
+def _merge(cfg: Config, base: Entry, new: Entry, local: Entry, rel: str) -> Entry | None:
+    """Three-way merge of one file; None if it conflicts or breaks a JSON file."""
+    if "120000" in (base.mode, new.mode, local.mode):
+        return None
+    with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
+        paths = []
+        for name, entry in (("local", local), ("base", base), ("new", new)):
+            path = Path(folder, name)
+            path.write_bytes(entry.data)
+            paths.append(str(path))
+        try:
+            merged = _git(cfg, "merge-file", "-p", "--quiet", *paths)
+        except ApplyError:
+            return None
+    if rel.endswith(".json"):
+        try:
+            json.loads(merged)
+        except ValueError:
+            return None
+    return Entry(new.mode, merged)
+
+
+def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path) -> list[str]:
+    """Bring the live tree from ``old`` to ``new``, keeping local edits. Returns notes."""
+    notes = []
+    for rel in sorted(old.keys() | new.keys()):
+        path = cfg.live / PACKAGE / rel
+        base, target, local = old.get(rel), new.get(rel), _read(path)
+        if local == target or (base == target and local is not None):
+            continue
+        edited = local is not None and local != base
+        if edited and target is not None and base is not None and local is not None:
+            merged = _merge(cfg, base, target, local, rel)
+            if merged is not None:
+                _write(path, merged)
+                notes.append(f"{rel}: merged with your local edits")
+                continue
+        if edited and local is not None:
+            _write(backup / "live" / rel, local)
+            notes.append(f"{rel}: your local edits conflicted; saved in {backup / 'live' / rel}")
+        if target is None:
+            path.unlink(missing_ok=True)
+        else:
+            _write(path, target)
+    return notes
+
+
+# --- links from ~ ---
+
+
+def _live_files(cfg: Config) -> Iterator[str]:
+    root = cfg.live / PACKAGE
+    for folder, dirs, names in os.walk(root):
+        dirs.sort()
+        for name in sorted([*names, *(d for d in dirs if Path(folder, d).is_symlink())]):
+            if not name.startswith(".apply-"):
+                yield str(Path(folder, name).relative_to(root))
+
+
+def _set_aside(cfg: Config, path: Path, backup: Path) -> str:
+    saved = backup / path.relative_to(cfg.home)
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(path, saved)
+    return f"~/{path.relative_to(cfg.home)}: moved to {saved}"
+
+
+def link_home(cfg: Config, backup: Path, checkout: Path | None = None) -> list[str]:
+    """Link every live file into ~. Anything else in the way is moved to the backup folder.
+
+    Args:
+        cfg: Paths.
+        backup: Where to move what is in the way.
+        checkout: A checkout whose links are replaced without a backup (they are links to
+            the same files this tree now serves).
+    """
+    notes = []
+    for rel in _live_files(cfg):
+        source, target = cfg.live / PACKAGE / rel, cfg.home / rel
+        for parent in reversed(PurePosixPath(rel).parents[:-1]):
+            if (cfg.home / parent).is_symlink():
+                notes.append(_set_aside(cfg, cfg.home / parent, backup))
+                break
+        if target.is_symlink():
+            points_to = Path(os.path.normpath(target.parent / os.readlink(target)))
+            if points_to == source:
+                continue
+            if checkout is None or points_to != checkout / PACKAGE / rel:
+                notes.append(_set_aside(cfg, target, backup))
+        elif target.exists():
+            notes.append(_set_aside(cfg, target, backup))
+        _write(target, Entry("120000", str(source).encode()))
+    return notes
+
+
+def unlink_removed(cfg: Config, removed: set[str]) -> None:
+    """Remove links in ~ to files that left the live tree."""
+    for rel in removed:
+        source, target = cfg.live / PACKAGE / rel, cfg.home / rel
+        if target.is_symlink() and os.readlink(target) == str(source) and not source.exists():
+            target.unlink()
+
+
+# --- state ---
+
+
+def _load_state(cfg: Config) -> dict[str, Any]:
+    try:
+        state: dict[str, Any] = json.loads((cfg.base / "state.json").read_text())
+    except FileNotFoundError:
+        raise ApplyError("not installed: run the install command first") from None
+    if not _SHA.fullmatch(str(state.get("applied"))):
+        raise ApplyError("state.json has no valid applied commit")
+    return state
+
+
+def _save_json(path: Path, data: dict[str, Any]) -> None:
+    _write(path, Entry("100644", (json.dumps(data, indent=2) + "\n").encode()))
+
+
+def _systemctl(*args: str) -> None:
+    done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    if done.returncode:
+        raise ApplyError(f"systemctl {args[0]} failed: {done.stderr.strip()[:200]}")
+
+
+def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path | None = None, reload: Callable[..., None] = _systemctl) -> Outcome:
+    """Do one pass and record it.
+
+    Args:
+        cfg: Paths and repo.
+        approve: Decides whether a guarded commit was approved.
+        checkout: See ``link_home``.
+        reload: Called with ``daemon-reload`` when unit files changed.
+    """
+    state = _load_state(cfg)
+    applied = state["applied"]
+    out = last_approved(cfg, applied, fetch(cfg), approve, set(state.get("accepted", [])))
+    old, new = tree(cfg, applied), tree(cfg, out.applied)
+    backup = cfg.home / ".dotfiles-backup" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    out.notes += update_live(cfg, old, new, backup)
+    out.notes += link_home(cfg, backup, checkout)
+    unlink_removed(cfg, old.keys() - new.keys())
+    own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
+    if own is not None:
+        _write(cfg.base / "apply-merged.py", own)
+    units = UNITS.removeprefix(f"{PACKAGE}/")
+    if any(rel.startswith(units) and old.get(rel) != new.get(rel) for rel in old.keys() | new.keys()):
+        reload("daemon-reload")
+    # Last, so a pass that failed part way is repeated in full.
+    _save_json(cfg.base / "state.json", {**state, "applied": out.applied})
+    return out
+
+
+def write_status(cfg: Config, *, out: Outcome | None = None, error: str | None = None) -> None:
+    """Write the status file agents read. It is a report only: nothing trusts it."""
+    status: dict[str, Any] = {"checked": datetime.now().astimezone().isoformat(timespec="seconds"), "ok": error is None}
+    if error is not None:
+        status["error"] = error
+    if out is not None:
+        status |= {"applied": out.applied, "waiting": out.waiting, "why": out.why, "notes": out.notes}
+        if out.waiting:
+            status["ok"] = False
+    _save_json(cfg.status, status)
+
+
+# --- install ---
+
+
+def checkout_head(checkout: Path, branch: str) -> str | None:
+    """Read a checkout's branch commit from its files, without running git in it."""
+    git_dir = checkout / ".git"
+    loose = git_dir / "refs/heads" / branch
+    if loose.is_file():
+        found = loose.read_text().strip()
+        return found if _SHA.fullmatch(found) else None
+    packed = git_dir / "packed-refs"
+    for line in packed.read_text().splitlines() if packed.is_file() else []:
+        if line.endswith(f" refs/heads/{branch}") and _SHA.fullmatch(line[:40]):
+            return line[:40]
+    return None
+
+
+def install(cfg: Config, checkout: Path, approve: Approver = merged_by_owner, systemctl: Callable[..., None] = _systemctl) -> Outcome:
+    """Set up the job: copy what is live now, then do a first pass over it."""
+    if (cfg.base / "state.json").exists():
+        raise ApplyError(f"already installed in {cfg.base}")
+    if not (checkout / PACKAGE).is_dir():
+        raise ApplyError(f"{checkout} is not a dotfiles checkout")
+    cfg.base.mkdir(parents=True, exist_ok=True)
+    cfg.base.chmod(0o700)
+    tip = fetch(cfg)
+    base = checkout_head(checkout, cfg.branch)
+    if base is None or not is_ancestor(cfg, base, tip):
+        raise ApplyError(f"the {cfg.branch} branch of {checkout} is not on GitHub's {cfg.branch}; update it first")
+    known = tree(cfg, base)
+    root = checkout / PACKAGE
+    for folder, _, names in os.walk(root):
+        for name in names:
+            path = Path(folder, name)
+            rel = str(path.relative_to(root))
+            entry = _read(path)
+            # Agent sandboxes leave empty read-only files at protected names: not content.
+            placeholder = entry is not None and entry.mode != "120000" and not entry.data and not path.stat().st_mode & 0o200
+            if entry is None or placeholder or any(fnmatch.fnmatchcase(f"/{rel}", glob) for glob in SKIP_LOCAL):
+                continue
+            if entry != known.get(rel):
+                print(f"  keeping your local version: {rel}")
+            _write(cfg.live / PACKAGE / rel, entry)
+    for rel, entry in known.items():
+        if _read(cfg.live / PACKAGE / rel) is None:
+            _write(cfg.live / PACKAGE / rel, entry)
+    _save_json(cfg.base / "state.json", {"applied": base, "accepted": []})
+    out = run_pass(cfg, approve, checkout=checkout, reload=systemctl)
+    if not (cfg.home / ".config/systemd/user/apply-merged.timer").exists() or not (cfg.base / "apply-merged.py").exists():
+        (cfg.base / "state.json").unlink()
+        raise ApplyError(f"the apply job itself is not on an approved commit yet ({out.why or 'merge its pull request first'})")
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", "apply-merged.timer")
+    return out
+
+
+def accept(cfg: Config, sha: str) -> None:
+    """Record the user's approval of one commit GitHub does not show as merged by them."""
+    if not _SHA.fullmatch(sha):
+        raise ApplyError("give the full 40-character commit id")
+    state = _load_state(cfg)
+    _save_json(cfg.base / "state.json", {**state, "accepted": sorted({*state.get("accepted", []), sha})})
+
+
+# --- command line ---
+
+
+def _describe(out: Outcome) -> str:
+    green, yellow, off = ("\033[32m", "\033[33m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
+    lines = [f"{green}live at {out.applied[:12]}{off}"]
+    if out.waiting:
+        lines.append(f"{yellow}not applied: {out.waiting[:12]}: {out.why}{off}")
+    return "\n".join([*lines, *(f"  {note}" for note in out.notes)])
+
+
+def main() -> int:
+    """Command-line entry point."""
+    parser = argparse.ArgumentParser(description="Apply dotfiles the owner merged on GitHub to this machine.")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("run", help="do one pass (what the timer runs)")
+    setup = commands.add_parser("install", help="set the job up on this machine, once")
+    setup.add_argument("-c", "--checkout", type=Path, default=Path.home() / "proj/dotfiles", help="the checkout ~ links into now")
+    commands.add_parser("status", help="print the last status")
+    approve = commands.add_parser("accept", help="approve one commit by hand")
+    approve.add_argument("sha")
+    args = parser.parse_args()
+    cfg = Config()
+    if args.command == "status":
+        print(cfg.status.read_text() if cfg.status.is_file() else "no pass has run yet")
+        return 0
+    try:
+        cfg.base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (cfg.base / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.command == "accept":
+                accept(cfg, args.sha)
+                print("accepted; the next pass applies it")
+                return 0
+            out = install(cfg, args.checkout.resolve()) if args.command == "install" else run_pass(cfg)
+    except (ApplyError, OSError) as error:
+        print(f"apply-merged: {error}", file=sys.stderr)
+        write_status(cfg, error=str(error))
+        return 1
+    write_status(cfg, out=out)
+    print(_describe(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
