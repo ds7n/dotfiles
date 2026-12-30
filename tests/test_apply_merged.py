@@ -742,6 +742,106 @@ class ApplyMerged(unittest.TestCase):
         self.run_pass()
         self.assertFalse((self.home / ".newrc").is_symlink())
 
+    # Upstream files for which something of yours is in the way.
+    OBSTRUCTED = {"l1/new": "n\n", "l2": "n\n", "h1/new": "n\n", "h2": "n\n", "h3": "n\n", "h4": "n\n"}
+
+    def obstruct(self) -> None:
+        (self.live / "l1").write_text("mine l1\n")
+        (self.live / "l2").mkdir()
+        (self.live / "l2/mine").write_text("mine l2\n")
+        (self.home / "h1").write_text("mine h1\n")
+        (self.home / "h2").write_text("mine h2\n")
+        (self.home / "h2").chmod(0o600)
+        (self.home / "h3").symlink_to("elsewhere")
+        (self.home / "h4/deep").mkdir(parents=True)
+        (self.home / "h4/deep/mine").write_text("mine h4\n")
+
+    def assert_obstructions_back(self) -> None:
+        texts = {"l1": "mine l1\n", "l2/mine": "mine l2\n"}
+        self.assertEqual({rel: (self.live / rel).read_text() for rel in texts}, texts)
+        texts = {"h1": "mine h1\n", "h2": "mine h2\n", "h4/deep/mine": "mine h4\n"}
+        self.assertEqual({rel: (self.home / rel).read_text() for rel in texts}, texts)
+        self.assertFalse((self.home / "h2").is_symlink())
+        self.assertEqual(oct((self.home / "h2").stat().st_mode & 0o777), oct(0o600))
+        self.assertEqual(os.readlink(self.home / "h3"), "elsewhere")
+
+    def test_undo_puts_back_what_was_moved_out_of_the_way(self) -> None:
+        self.install()
+        self.obstruct()
+        self.failed_pass(self.OBSTRUCTED)
+        self.assertEqual((self.home / "h2").read_text(), "n\n")
+        self.revert()
+        self.assertEqual(self.run_pass().notes, [])
+        self.assert_obstructions_back()
+
+    def test_retry_that_still_moves_a_file_away_says_so_and_keeps_one_copy(self) -> None:
+        self.install()
+        (self.home / "h2").write_text("mine\n")
+        self.failed_pass({"h2": "n\n"})
+        [note] = self.run_pass().notes
+        [saved] = (self.cfg.base / "backup").rglob("h2")
+        self.assertEqual((note, saved.read_text()), (f"~/h2: moved to {saved}", "mine\n"))
+        self.assertEqual((self.home / "h2").read_text(), "n\n")
+
+    def test_your_file_is_not_taken_for_an_edit_of_one_that_was_never_linked(self) -> None:
+        self.install()
+        (self.home / "h2").write_text("mine\n")
+        self.commit({"h2": "n\n"})
+        with mock.patch.object(am, "link_home", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.run_pass()
+        self.revert()
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertFalse((self.home / "h2").is_symlink())
+        self.assertEqual((self.home / "h2").read_text(), "mine\n")
+        self.assertFalse((self.live / "h2").exists())
+
+    def test_undo_does_not_overwrite_what_took_the_place_since(self) -> None:
+        self.install()
+        (self.live / "l1").write_text("mine\n")
+        self.failed_pass({"l1/new": "n\n"})
+        (self.live / "l1/later").write_text("later\n")
+        self.revert()
+        [note] = self.run_pass().notes
+        [saved] = [path for path in (self.cfg.base / "backup").rglob("l1") if path.is_file()]
+        self.assertEqual(note, f"l1: something else is there now; what a stopped update moved away is in {saved}")
+        self.assertEqual((saved.read_text(), (self.live / "l1/later").read_text()), ("mine\n", "later\n"))
+
+    def test_undo_puts_nothing_back_through_a_planted_link(self) -> None:
+        self.install()
+        (self.home / "d").mkdir()
+        (self.home / "d/f").write_text("mine\n")
+        self.failed_pass({"d/f": "n\n"})
+        (self.home / "d/f").unlink()
+        (self.home / "d").rmdir()
+        (self.dir / "outside").mkdir()
+        (self.home / "d").symlink_to(self.dir / "outside")
+        self.revert()
+        [note] = self.run_pass().notes
+        self.assertIn("~/d/f: something else is there now", note)
+        self.assertEqual(list((self.dir / "outside").iterdir()), [])
+
+    def test_retried_install_puts_back_what_was_moved_and_declining_changes_nothing(self) -> None:
+        def broken(*_args: str) -> None:
+            raise am.ApplyError("daemon-reload failed")
+
+        (self.checkout / "home/l1").write_text("mine l1\n")
+        (self.home / "h2").write_text("mine h2\n")
+        self.commit({"l1/new": "n\n", "h2": "n\n", self.UNIT: "[Timer]\nOnBootSec=1\n"})
+        with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+            am.install(self.cfg, self.checkout, self.approve, broken, self.confirm)
+        self.revert()
+        before = self.everything()
+        self.answer = False
+        with self.assertRaisesRegex(am.ApplyError, "not confirmed, so nothing was changed"):
+            self.install()
+        self.assertEqual(self.everything(), before)
+        self.assertIn("+mine l1\n", self.shown[-1])
+        self.answer = True
+        self.install()
+        self.assertEqual((self.live / "l1").read_text(), "mine l1\n")
+        self.assertEqual((self.home / "l1").read_text(), "mine l1\n")
+        self.assertEqual((self.home / "h2").read_text(), "mine h2\n")
+
     def stop_at(self, step: int) -> bool:
         """Run a pass that is cut off before its ``step``-th change on disk. False if it finished."""
         left = step
@@ -769,25 +869,30 @@ class ApplyMerged(unittest.TestCase):
     def test_a_stop_at_any_change_is_undone_after_a_revert(self) -> None:
         self.install()
         (self.live / ".claude/CLAUDE.md").write_text("rules\nmine\n")
+        self.obstruct()
+        self.run_pass()  # Links the untracked live files.
         job = str(self.cfg.base)
 
         def visible() -> dict[str, bytes | str]:
             return {path: held for path, held in self.everything().items() if not path.startswith(job)}
 
         before = visible()
-        change = {".tmux.conf": "bad\n", ".newrc": "x\n", ".claude/themes/t.json": None, self.UNIT: "[Timer]\nOnBootSec=1\n"}
-        for first in range(1, 60):
-            self.commit(change)
-            stopped = self.stop_at(first)
+        change = {".tmux.conf": "bad\n", ".newrc": "x\n", ".claude/themes/t.json": None, self.UNIT: "[Timer]\nOnBootSec=1\n", **self.OBSTRUCTED}
+        for first in range(1, 120):
+            sha = self.commit(change)
+            self.assertTrue(self.stop_at(first))
+            if json.loads((self.cfg.base / "state.json").read_text())["applied"] == sha:
+                break  # Stopped after it was recorded: finished, but its notes were lost.
             self.revert()
-            if not stopped:
-                break
             with self.subTest(first=first):
                 self.stop_at(first % 7 + 1)  # The recovery is cut off as well.
                 self.run_pass()
                 self.assertEqual(visible(), before)
-        self.assertGreater(first, 10)
-        self.assertLess(first, 59)
+        self.assertGreater(first, 30)
+        notes = self.run_pass().notes
+        self.assertEqual(sorted(note.split(":")[0] for note in notes), ["l1", "l2", "~/h1", "~/h2", "~/h3", "~/h4", "~/l1", "~/l2"])
+        self.assertTrue(all(os.path.lexists(note.split("moved to ")[1]) for note in notes), notes)
+        self.assertEqual(self.run_pass().notes, [])
 
     def test_declining_a_retried_install_changes_nothing(self) -> None:
         self.half_installed()
