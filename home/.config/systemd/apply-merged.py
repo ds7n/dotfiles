@@ -891,21 +891,24 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bo
     out = last_approved(cfg, work.applied, fetch(cfg), approve, set(work.state.get("accepted", [])))
     old = tree(cfg, work.applied) if work.version else {}
     new = old if work.version and out.applied == work.applied else tree(cfg, out.applied)
-    postponed = None
-    trial = _Pass(cfg, _load_state(cfg, installing=installing), dry=True)
-    if not installing:
-        if trial.needs_switch(trial.gather(old, new)[0].files):
+    postponed, may_switch = None, installing
+    while True:
+        trial = _Pass(cfg, _load_state(cfg, installing=installing), dry=True)
+        if not may_switch and trial.needs_switch(trial.gather(old, new)[0].files):
             if new == old:  # Only local edits, which have to work soon whatever is running.
                 _wait_for_gap(GAP_WAIT)
             elif not work.is_time():
                 postponed, out.applied, new = out.applied, work.applied, old
+            may_switch = True
         # The user may have edited something since: while this waited, or before that while it fetched.
-        work = _Pass(cfg, _load_state(cfg))
+        work = _Pass(cfg, _load_state(cfg, installing=installing))
+        result, took = work.gather(old, new)
+        if may_switch or not work.needs_switch(result.files):
+            break  # Otherwise something was edited after the trial, so it has to be decided again.
     if postponed:
         work.notes.append(f"{postponed[:12]}: goes live once no sandboxed command is running, or after about {MAX_POSTPONED // 60} minutes")
     else:
         work.state.pop("postponed", None)
-    result, took = work.gather(old, new)
     for note in result.notes:
         work.tell(note)
     for rel, entry in result.lost.items():

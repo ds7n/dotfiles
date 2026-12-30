@@ -1342,6 +1342,40 @@ class ApplyMerged(unittest.TestCase):
                 self.assertEqual((out.applied, self.live_now(), self.slept), (self.git("rev-parse", "HEAD"), live, 0))
                 self.assertEqual((self.read(".tmux.conf"), self.saved()), ("new\n", {}))
 
+    def test_an_edit_right_after_the_dry_run_causes_no_switch_without_a_gap(self) -> None:
+        def update() -> None:
+            (self.live / ".tmux.conf").write_text(TMUX)
+
+        def saved_over() -> None:
+            self.replace(".tmux.conf", "mine\n")
+
+        def private() -> None:
+            self.replace(".tmux.conf", TMUX)
+            (self.home / ".tmux.conf").chmod(0o600)
+
+        for edit, text, applied in ((update, TMUX, False), (saved_over, "mine\n", True), (private, TMUX, True)):
+            with self.subTest(edit.__name__):
+                self.setUp()
+                self.install()
+                if edit is update:  # The live file is the same as the update, until just after the dry run.
+                    self.commit({".tmux.conf": "new\n"})
+                    (self.live / ".tmux.conf").write_text("new\n")
+                self.busy = lambda: True
+                gather, trials, live = am._Pass.gather, [], self.live_now()
+
+                def gather_and_edit(work: Any, *args: Any, edit: Any = edit, gather: Any = gather, trials: Any = trials) -> Any:
+                    found = gather(work, *args)
+                    if work.dry:
+                        trials.append(1)
+                        if len(trials) == 1:
+                            edit()
+                    return found
+
+                with mock.patch.object(am._Pass, "gather", gather_and_edit):
+                    out = self.run_pass()
+                self.assertEqual((out.applied == self.git("rev-parse", "HEAD"), self.slept, len(trials)), (applied, am.GAP_WAIT, 2))
+                self.assertEqual((self.read(".tmux.conf"), self.saved(), self.live_now() != live), (text, {}, applied))
+
     def test_nothing_is_moved_or_saved_before_the_wait(self) -> None:
         self.install()
         old = self.live.resolve() / ".tmux.conf"
