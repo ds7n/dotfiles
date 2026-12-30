@@ -218,6 +218,7 @@ class ApplyMerged(unittest.TestCase):
         out = self.run_pass()
         self.assertEqual((out.applied, out.notes), (self.first, []))
         self.assertTrue(self.live.is_symlink())
+        self.assertEqual(self.cfg.live.stat().st_mode & 0o777, 0o700)
         self.assertEqual({p: os.readlink(p) for p in links}, links)
         self.assertEqual((self.read(".tmux.conf"), self.read(".config/ghostty/config")), ("mine\n", "font\n"))
         self.assertEqual((self.cfg.versions / "before-switch/.tmux.conf").read_text(), "mine\n")
@@ -618,7 +619,49 @@ class ApplyMerged(unittest.TestCase):
             self.run_pass()
         self.assertEqual(self.read(".tmux.conf"), TMUX)
 
+    def test_edit_that_cannot_be_read_is_reported_and_left_alone(self) -> None:
+        self.install()
+        self.replace(".tmux.conf", "mine\n")
+        (self.home / ".tmux.conf").chmod(0)
+        self.commit({".claude/CLAUDE.md": "other\n"})
+        self.assertIn(".tmux.conf: could not take in your edit: ", self.run_pass().notes[0])
+        self.assertEqual((self.read(".claude/CLAUDE.md"), self.mode(".tmux.conf")), ("other\n", 0))
+        (self.home / ".tmux.conf").chmod(0o600)
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), (self.home / ".tmux.conf").is_symlink()), ("mine\n", True))
+
+    def test_edit_left_over_from_a_killed_pass_is_saved(self) -> None:
+        self.install()
+        left = self.home / ".claude" / am.TEMP
+        left.write_text("last save\n")
+        self.run_pass()
+        self.assertEqual((list(self.saved().values()), left.exists()), (["last save\n"], False))
+        left.write_text("rules\n")
+        self.assertEqual((self.run_pass().notes, left.exists()), ([], False))
+
+    def test_new_file_made_during_the_switch_that_no_longer_fits_is_saved(self) -> None:
+        self.install()
+        self.commit({".claude/themes/t.json": None})
+        self.commit({".claude/themes": "now a file\n"})
+        real = os.sync
+
+        def late() -> None:
+            (self.live / ".claude/themes/new.json").write_text("just now")
+            real()
+
+        with mock.patch.object(am.os, "sync", side_effect=late):
+            self.run_pass()
+        self.run_pass()
+        self.assertEqual((self.read(".claude/themes"), self.saved()), ("now a file\n", {".claude/themes/new.json": "just now"}))
+
     # Links
+    def test_pipe_in_the_way_is_renamed(self) -> None:
+        self.install()
+        os.mkfifo(self.home / ".newrc")
+        self.commit({".newrc": "managed\n"})
+        self.assertEqual(self.run_pass().notes, ["~/.newrc: was in the way; renamed to .newrc.before-dotfiles"])
+        self.assertEqual((self.read(".newrc"), (self.home / ".newrc.before-dotfiles").is_fifo()), ("managed\n", True))
+
     def test_folder_becomes_a_file_and_back(self) -> None:
         self.install()
         self.commit({".claude/themes/t.json": None})
@@ -771,7 +814,27 @@ class ApplyMerged(unittest.TestCase):
         before = os.readlink(self.live)
         sha = self.commit({"README.md": "r"}, root=".")
         self.assertEqual((self.run_pass().applied, os.readlink(self.live)), (sha, before))
+        self.assertEqual(self.state()["versions"][Path(before).name]["sha"], sha)
         self.assertEqual(self.run_pass().applied, sha)
+
+    def test_systemctl_failure_is_an_error(self) -> None:
+        tool = self.dir / "systemctl"
+        tool.write_text('#!/bin/sh\necho "no $2" >&2\nexit 1\n')
+        tool.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{self.dir}:{os.environ['PATH']}"}):
+            with self.assertRaisesRegex(am.ApplyError, "systemctl daemon-reload failed: no daemon-reload"):
+                am._systemctl("daemon-reload")
+
+    def test_state_that_cannot_be_used_stops_a_pass(self) -> None:
+        with self.assertRaisesRegex(am.ApplyError, "not where it should be"):
+            self.run_pass()
+        self.install()
+        path = self.cfg.base / "state.json"
+        for text, message in (("{", "state.json is damaged"), ('{"applied": "x"}', "no valid applied commit"), (None, "not installed: run the install")):
+            path.unlink() if text is None else path.write_text(text)
+            with self.assertRaisesRegex(am.ApplyError, message):
+                self.run_pass()
+        self.assertEqual(self.read(".tmux.conf"), TMUX)
 
     # Status
     def test_status_reports_waiting_and_errors(self) -> None:

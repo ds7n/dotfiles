@@ -181,15 +181,6 @@ def fetch(cfg: Config) -> str:
     return _git(cfg, "rev-parse", ref).decode().strip()
 
 
-def is_ancestor(cfg: Config, sha: str, of: str) -> bool:
-    """Whether ``sha`` is a known commit on the history of ``of``."""
-    try:
-        _git(cfg, "merge-base", "--is-ancestor", sha, of)
-    except ApplyError:
-        return False
-    return True
-
-
 def tree(cfg: Config, sha: str) -> dict[str, Entry]:
     """Return the package's files at a commit, by path inside the package."""
     files: dict[str, Entry] = {}
@@ -628,9 +619,11 @@ class _Pass:
         for rel in sorted(wanted):
             try:
                 self._link(rel, was_linked=rel in linked)
-                done.append(rel)
             except (BlockedError, OSError) as error:
                 self.notes.append(f"~/{rel}: not linked: {error}")
+                if rel not in linked:
+                    continue
+            done.append(rel)
         self.state |= {"links": done, "linking": []}
 
     def _link(self, rel: str, *, was_linked: bool) -> None:
