@@ -495,8 +495,10 @@ def put_back(journal: Journal, place: str, root: Path, *, copy: bool = False) ->
         # Not in the backup: the pass stopped before the move, or it is back already.
         if where != place or not os.path.lexists(saved):
             continue
-        _remove_if_empty(path)
-        if _blocked(root, rel) or os.path.lexists(path):
+        blocked = _blocked(root, rel) is not None
+        if not blocked:
+            _remove_if_empty(path)
+        if blocked or os.path.lexists(path):
             notes.append(f"{'~/' if place == '~' else ''}{rel}: something else is there now; what a stopped update moved away is in {saved}")
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -517,6 +519,7 @@ def undo(cfg: Config, journal: Journal, backup: Path, live: Path) -> tuple[list[
         interrupted undo already removed: its link in ~ may still be there.
     """
     root = live / PACKAGE
+    added: dict[str, Entry] = {}
     was: dict[str, Entry] = {}
     wrote: dict[str, Entry] = {}
     for rel, (before, after) in journal.files.items():
@@ -526,9 +529,13 @@ def undo(cfg: Config, journal: Journal, backup: Path, live: Path) -> tuple[list[
         if before is not None:
             was[rel] = before
         if after is not None:
-            wrote[rel] = after
-    notes = update_live(cfg, wrote, was, backup, live=live)
-    return notes + put_back(journal, "live", root, copy=live != cfg.live), journal.added()
+            (added if before is None else wrote)[rel] = after
+    # Backwards: new files go, what they had moved away returns, and then the tracked files,
+    # so that a folder which held both comes back whole.
+    notes = update_live(cfg, added, {}, backup, live=live)
+    notes += put_back(journal, "live", root, copy=live != cfg.live)
+    notes += update_live(cfg, wrote, was, backup, live=live)
+    return notes, journal.added()
 
 
 def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
@@ -622,8 +629,10 @@ def link_home(cfg: Config, backup: Path, journal: Journal, checkout: Path | None
 
 
 def unlink_removed(cfg: Config, removed: set[str]) -> None:
-    """Remove links in ~ to files that left the live tree."""
+    """Remove links in ~ to files that left the live tree, never through a linked folder."""
     for rel in removed:
+        if _blocked(cfg.home, rel) is not None:
+            continue
         source, target = cfg.live / PACKAGE / rel, cfg.home / rel
         if target.is_symlink() and os.readlink(target) == str(source) and not source.is_file():
             target.unlink()
@@ -643,6 +652,7 @@ def unlink_checkout(cfg: Config, checkout: Path, applied: str) -> list[str]:
     notes = []
     for rel in sorted(rels):
         target = cfg.home / rel
+        # Behind a linked folder too: what counts is that the path in ~ leads to the checkout.
         if target.is_symlink() and Path(os.path.normpath(target.parent / os.readlink(target))) == root / rel:
             target.unlink()
             notes.append(f"~/{rel}: removed its link to the checkout, because it is not a live file")

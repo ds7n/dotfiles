@@ -67,6 +67,8 @@ class ApplyMerged(unittest.TestCase):
             path = self.up / root / rel
             if text is None:
                 path.unlink()
+                if not any(path.parent.iterdir()):
+                    path.parent.rmdir()
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
@@ -743,12 +745,14 @@ class ApplyMerged(unittest.TestCase):
         self.assertFalse((self.home / ".newrc").is_symlink())
 
     # Upstream files for which something of yours is in the way.
-    OBSTRUCTED = {"l1/new": "n\n", "l2": "n\n", "h1/new": "n\n", "h2": "n\n", "h3": "n\n", "h4": "n\n"}
+    OBSTRUCTED = {".claude/themes/t.json": None, ".claude/themes": "n\n", "l1/new": "n\n", "l2": "n\n", "h1/new": "n\n", "h2": "n\n", "h3": "n\n", "h4": "n\n"}
 
     def obstruct(self) -> None:
         (self.live / "l1").write_text("mine l1\n")
         (self.live / "l2").mkdir()
         (self.live / "l2/mine").write_text("mine l2\n")
+        (self.live / ".claude/themes/mine").write_text("mine themes\n")  # Beside a tracked file.
+        (self.home / ".claude/themes/own").write_text("own themes\n")
         (self.home / "h1").write_text("mine h1\n")
         (self.home / "h2").write_text("mine h2\n")
         (self.home / "h2").chmod(0o600)
@@ -757,9 +761,9 @@ class ApplyMerged(unittest.TestCase):
         (self.home / "h4/deep/mine").write_text("mine h4\n")
 
     def assert_obstructions_back(self) -> None:
-        texts = {"l1": "mine l1\n", "l2/mine": "mine l2\n"}
+        texts = {"l1": "mine l1\n", "l2/mine": "mine l2\n", ".claude/themes/mine": "mine themes\n", ".claude/themes/t.json": "{}"}
         self.assertEqual({rel: (self.live / rel).read_text() for rel in texts}, texts)
-        texts = {"h1": "mine h1\n", "h2": "mine h2\n", "h4/deep/mine": "mine h4\n"}
+        texts = {".claude/themes/own": "own themes\n", ".claude/themes/t.json": "{}", "h1": "mine h1\n", "h2": "mine h2\n", "h4/deep/mine": "mine h4\n"}
         self.assertEqual({rel: (self.home / rel).read_text() for rel in texts}, texts)
         self.assertFalse((self.home / "h2").is_symlink())
         self.assertEqual(oct((self.home / "h2").stat().st_mode & 0o777), oct(0o600))
@@ -813,12 +817,54 @@ class ApplyMerged(unittest.TestCase):
         self.failed_pass({"d/f": "n\n"})
         (self.home / "d/f").unlink()
         (self.home / "d").rmdir()
-        (self.dir / "outside").mkdir()
+        (self.dir / "outside/f/empty").mkdir(parents=True)
         (self.home / "d").symlink_to(self.dir / "outside")
         self.revert()
         [note] = self.run_pass().notes
         self.assertIn("~/d/f: something else is there now", note)
-        self.assertEqual(list((self.dir / "outside").iterdir()), [])
+        self.assertEqual(list((self.dir / "outside").rglob("*")), [self.dir / "outside/f", self.dir / "outside/f/empty"])
+
+    def test_no_link_is_removed_through_a_planted_link(self) -> None:
+        for undone in (False, True):
+            with self.subTest(undone=undone):
+                self.setUp()
+                self.install()
+                if undone:
+                    self.failed_pass({"d/f": "n\n"})
+                else:
+                    self.commit({"d/f": "n\n"})
+                    self.run_pass()
+                (self.home / "d/f").unlink()
+                (self.home / "d").rmdir()
+                (self.dir / "outside").mkdir()
+                (self.dir / "outside/f").symlink_to(self.live / "d/f")
+                (self.home / "d").symlink_to(self.dir / "outside")
+                self.revert()
+                self.run_pass()
+                self.assertFalse((self.live / "d/f").exists())
+                self.assertTrue((self.dir / "outside/f").is_symlink())
+
+    def test_removing_a_file_leaves_folders_behind_a_planted_link_alone(self) -> None:
+        self.commit({"d/sub/f": "n\n"})
+        self.install()
+        (self.live / "d/sub/f").unlink()
+        (self.live / "d/sub").rmdir()
+        (self.live / "d").rmdir()
+        (self.dir / "outside/sub").mkdir(parents=True)
+        (self.live / "d").symlink_to(self.dir / "outside")
+        sha = self.commit({"d/sub/f": None})
+        self.assertEqual(self.run_pass().applied, sha)
+        self.assertTrue((self.dir / "outside/sub").is_dir())
+
+    def test_install_removes_a_checkout_link_behind_a_linked_folder_too(self) -> None:
+        self.commit({"d/f": "x"})
+        base = self.commit({"d/f": None})
+        (self.checkout / ".git/refs/heads/main").write_text(base + "\n")
+        (self.dir / "outside").mkdir()
+        (self.dir / "outside/f").symlink_to(self.checkout / "home/d/f")
+        (self.home / "d").symlink_to(self.dir / "outside")
+        self.install()
+        self.assertFalse((self.dir / "outside/f").is_symlink())
 
     def test_retried_install_puts_back_what_was_moved_and_declining_changes_nothing(self) -> None:
         def broken(*_args: str) -> None:
@@ -890,7 +936,7 @@ class ApplyMerged(unittest.TestCase):
                 self.assertEqual(visible(), before)
         self.assertGreater(first, 30)
         notes = self.run_pass().notes
-        self.assertEqual(sorted(note.split(":")[0] for note in notes), ["l1", "l2", "~/h1", "~/h2", "~/h3", "~/h4", "~/l1", "~/l2"])
+        self.assertEqual(sorted(note.split(":")[0] for note in notes), [".claude/themes", "l1", "l2", "~/.claude/themes", "~/h1", "~/h2", "~/h3", "~/h4", "~/l1", "~/l2"])
         self.assertTrue(all(os.path.lexists(note.split("moved to ")[1]) for note in notes), notes)
         self.assertEqual(self.run_pass().notes, [])
 
