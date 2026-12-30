@@ -279,7 +279,9 @@ class Journal:
         moves: What was in the way, oldest first: ``live`` or ``~``, the path there, and
             where in the backup it went.
         reload: Unit files were undone, and systemd has not been told yet.
-        unreported: Notes of a pass that finished but was stopped before it could report.
+        notes: What must still be reported even if this pass fails: the next one cannot find
+            it out again.
+        report: Everything a pass that did all its work has to report.
     """
 
     path: Path
@@ -287,7 +289,8 @@ class Journal:
     files: dict[str, tuple[Entry | None, Entry | None]] = field(default_factory=dict)
     moves: list[tuple[str, str, str]] = field(default_factory=list)
     reload: bool = False
-    unreported: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    report: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, cfg: Config, applied: str) -> "Journal":
@@ -301,8 +304,9 @@ class Journal:
             journal.reload = saved["reload"]
             journal.moves = [(place, rel, to) for place, rel, to in saved["moves"]]
             journal.files = {rel: (_unpack(was), _unpack(wrote)) for rel, (was, wrote) in saved["files"].items()}
-        else:
-            journal.unreported = [f"{'~/' if place == '~' else ''}{rel}: was in the way; moved to {to}" for place, rel, to in saved["moves"]]
+            journal.notes = saved["notes"]
+        else:  # That pass was recorded, so all it did stands.
+            journal.notes = saved["report"] or saved["notes"]
         return journal
 
     def add(self, rel: str, was: Entry | None, wrote: Entry | None) -> None:
@@ -319,6 +323,12 @@ class Journal:
         self.moves.append((place, str(rel), str(saved)))
         self._save()
 
+    def note(self, text: str) -> None:
+        """Keep a note until it is reported. Call it before the change that it describes."""
+        if text not in self.notes:
+            self.notes.append(text)
+            self._save()
+
     def rolled_back(self) -> None:
         """Forget the changes, which are undone, but not that systemd must reload."""
         self.reload = self.reload or any(_is_unit(rel) for rel in self.files)
@@ -327,12 +337,22 @@ class Journal:
 
     def _save(self) -> None:
         files = {path: [_pack(before), _pack(after)] for path, (before, after) in self.files.items()}
-        _save_json(self.path, {"applied": self.applied, "reload": self.reload, "moves": self.moves, "files": files})
+        _save_json(self.path, {"applied": self.applied, "reload": self.reload, "moves": self.moves, "notes": self.notes, "report": self.report, "files": files})
 
-    def clear(self) -> None:
-        """Forget the record."""
+    def finishing(self, report: list[str]) -> None:
+        """Keep the whole report. Call it before the pass is recorded."""
+        self.report = report
+        if report:
+            self._save()
+
+    def finished(self) -> None:
+        """Forget the changes, but not what is still to be reported."""
+        self.notes, self.report = self.report or self.notes, []
         self.files, self.moves, self.reload = {}, [], False
-        self.path.unlink(missing_ok=True)
+        if self.notes:
+            self._save()
+        else:
+            self.path.unlink(missing_ok=True)
 
 
 def _merge(cfg: Config, base: Entry, new: Entry, local: Entry, rel: str) -> Entry | None:
@@ -385,15 +405,14 @@ def _save_path(backup: Path, rel: Path | str) -> Path:
     return root / rel
 
 
-def adopt_edits(cfg: Config, journal: Journal) -> list[str]:
+def adopt_edits(cfg: Config, journal: Journal) -> None:
     """Take in edits saved over a link in ~.
 
     Many editors save by replacing the file, which turns the link into a regular file. Its
     content moves to the live tree, where it counts as a local edit, and the link is restored.
     A file that an unfinished pass added is left alone: its link may never have been made, and
-    then what is in ~ is another file of yours.
+    then what is in ~ is another file of yours. Notes go to ``journal``.
     """
-    notes = []
     added = journal.added()
     for rel in list(_live_files(cfg)):
         if rel in added:
@@ -404,19 +423,24 @@ def adopt_edits(cfg: Config, journal: Journal) -> list[str]:
         entry = _read(target)
         if entry is None:
             continue
+        journal.note(f"{rel}: kept your edit and restored its link")
         _write(source, entry)
         _write(target, Entry("120000", str(source).encode()))
-        notes.append(f"{rel}: kept your edit and restored its link")
-    return notes
 
 
-def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path, journal: Journal | None = None, live: Path | None = None) -> list[str]:
+def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path, journal: Journal | None = None, live: Path | None = None, note: Callable[[str], None] | None = None) -> list[str]:
     """Bring the live tree from ``old`` to ``new``, keeping local edits. Returns notes.
 
     Each change is recorded in ``journal``, if given, before it is made. ``live`` is another
-    copy of the live tree to work on.
+    copy of the live tree to work on. ``note`` is told each note before the change it describes.
     """
-    notes = []
+    notes: list[str] = []
+
+    def say(text: str) -> None:
+        notes.append(text)
+        if note is not None:
+            note(text)
+
     root = (live or cfg.live) / PACKAGE
     # Removals first: a folder may be turning into a file, or a file into a folder.
     for rel in sorted(old.keys() | new.keys(), key=lambda rel: (rel in new, rel)):
@@ -431,7 +455,7 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
         if local == target:
             continue
         if blocked is None and local is None and base is not None and target is not None:
-            notes.append(f"{rel}: you had deleted it; restored because a merge changed it")
+            say(f"{rel}: you had deleted it; restored because a merge changed it")
         edited = local is not None and local != base
         if edited and target is not None and base is not None and local is not None:
             merged = _merge(cfg, base, target, local, rel)
@@ -439,13 +463,13 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
                 merged = _as_private_as(merged, local, target)
                 if journal is not None:
                     journal.add(rel, local, merged)
+                say(f"{rel}: merged with your local edits")
                 _write(path, merged)
-                notes.append(f"{rel}: merged with your local edits")
                 continue
         if edited and local is not None:
             saved = _save_path(backup, f"live/{rel}")
             _write(saved, local)
-            notes.append(f"{rel}: your local edits conflicted; saved in {saved}")
+            say(f"{rel}: your local edits conflicted; saved in {saved}")
         wrote = None if target is None else _as_private_as(target, local)
         if journal is not None:
             journal.add(rel, local, wrote)
@@ -463,8 +487,8 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
             saved = _save_path(backup, f"live/{in_way.relative_to(root)}")
             if journal is not None:
                 journal.move("live", in_way.relative_to(root), saved)
+            say(f"{in_way.relative_to(root)}: was in the way; moved to {saved}")
             shutil.move(in_way, saved)
-            notes.append(f"{in_way.relative_to(root)}: was in the way; moved to {saved}")
         _write(path, wrote)
     return notes
 
@@ -477,19 +501,16 @@ def _remove_if_empty(path: Path) -> None:
         os.rmdir(folder)
 
 
-def put_back(journal: Journal, place: str, root: Path, *, copy: bool = False) -> list[str]:
+def put_back(journal: Journal, place: str, root: Path, note: Callable[[str], None], *, copy: bool = False) -> None:
     """Return what an unfinished pass moved out of the way to where it was.
 
     Args:
         journal: What the pass moved.
         place: Which moves: ``live`` or ``~``.
         root: The folder their paths are in.
+        note: Told about each one that stays in the backup, because something else is there now.
         copy: Leave the saved one in the backup as well.
-
-    Returns:
-        A note for each one that stays in the backup, because something else is there now.
     """
-    notes = []
     for where, rel, to in reversed(journal.moves):
         path, saved = root / rel, Path(to)
         # Not in the backup: the pass stopped before the move, or it is back already.
@@ -499,7 +520,7 @@ def put_back(journal: Journal, place: str, root: Path, *, copy: bool = False) ->
         if not blocked:
             _remove_if_empty(path)
         if blocked or os.path.lexists(path):
-            notes.append(f"{'~/' if place == '~' else ''}{rel}: something else is there now; what a stopped update moved away is in {saved}")
+            note(f"{'~/' if place == '~' else ''}{rel}: something else is there now; what a stopped update moved away is in {saved}")
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
         if not copy:
@@ -508,15 +529,16 @@ def put_back(journal: Journal, place: str, root: Path, *, copy: bool = False) ->
             shutil.copytree(saved, path, symlinks=True)
         else:
             shutil.copy2(saved, path, follow_symlinks=False)
-    return notes
 
 
-def undo(cfg: Config, journal: Journal, backup: Path, live: Path) -> tuple[list[str], set[str]]:
+def undo(cfg: Config, journal: Journal, backup: Path, live: Path, note: Callable[[str], None]) -> set[str]:
     """Undo in ``live`` what an unfinished pass changed, keeping edits made since.
 
+    ``note`` is told each note before the change it describes.
+
     Returns:
-        Notes, and the files that are not in the tree without the pass. That includes one an
-        interrupted undo already removed: its link in ~ may still be there.
+        The files that are not in the tree without the pass. That includes one an interrupted
+        undo already removed: its link in ~ may still be there.
     """
     root = live / PACKAGE
     added: dict[str, Entry] = {}
@@ -532,35 +554,34 @@ def undo(cfg: Config, journal: Journal, backup: Path, live: Path) -> tuple[list[
             (added if before is None else wrote)[rel] = after
     # Backwards: new files go, what they had moved away returns, and then the tracked files,
     # so that a folder which held both comes back whole.
-    notes = update_live(cfg, added, {}, backup, live=live)
-    notes += put_back(journal, "live", root, copy=live != cfg.live)
-    notes += update_live(cfg, wrote, was, backup, live=live)
-    return notes, journal.added()
+    update_live(cfg, added, {}, backup, live=live, note=note)
+    put_back(journal, "live", root, note, copy=live != cfg.live)
+    update_live(cfg, wrote, was, backup, live=live, note=note)
+    return journal.added()
 
 
-def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
-    """Undo an unfinished pass in the live tree and in ~. Returns notes.
+def roll_back(cfg: Config, journal: Journal, backup: Path) -> None:
+    """Undo an unfinished pass in the live tree and in ~. Notes go to ``journal``.
 
     Without this, a change reverted upstream before the next pass would look unchanged, and
     what the unfinished pass wrote would stay as if it were a local edit.
     """
     if not journal.files and not journal.moves:
-        return []
-    notes, removed = undo(cfg, journal, backup, cfg.live)
-    unlink_removed(cfg, removed)
-    notes += put_back(journal, "~", cfg.home)
+        return
+    unlink_removed(cfg, undo(cfg, journal, backup, cfg.live, journal.note))
+    put_back(journal, "~", cfg.home, journal.note)
     journal.rolled_back()
-    return notes
 
 
-def undo_in_copy(cfg: Config, journal: Journal, files: dict[str, Entry], backup: Path | None = None) -> tuple[dict[str, Entry], list[str], set[str]]:
+def undo_in_copy(cfg: Config, journal: Journal, files: dict[str, Entry], backup: Path | None = None) -> tuple[dict[str, Entry], set[str]]:
     """Undo an unfinished pass in a copy of a package folder, leaving the live tree alone.
 
     Args:
         cfg: Paths and repo.
         journal: What the unfinished pass changed.
         files: What the package folder holds.
-        backup: Where conflicting edits are saved. Without it they are not kept: a preview.
+        backup: Where conflicting edits are saved. Without it neither they nor the notes are
+            kept: a preview.
 
     Returns:
         The files without the pass, and what ``undo`` returns.
@@ -568,8 +589,9 @@ def undo_in_copy(cfg: Config, journal: Journal, files: dict[str, Entry], backup:
     with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
         copy = Path(folder, "live")
         _write_package(copy, files)
-        notes, removed = undo(cfg, journal, backup or Path(folder, "backup"), copy)
-        return _package_files(copy / PACKAGE), notes, removed
+        note = journal.note if backup else lambda _: None
+        removed = undo(cfg, journal, backup or Path(folder, "backup"), copy, note)
+        return _package_files(copy / PACKAGE), removed
 
 
 # --- links from ~ ---
@@ -638,25 +660,24 @@ def unlink_removed(cfg: Config, removed: set[str]) -> None:
             target.unlink()
 
 
-def unlink_checkout(cfg: Config, checkout: Path, applied: str) -> list[str]:
+def unlink_checkout(cfg: Config, checkout: Path, applied: str, journal: Journal) -> None:
     """Remove links in ~ that still lead into the checkout, for files that are not live.
 
     Such a link would let the checkout, which agents can write, keep deciding what runs. The
-    candidates are every path the package ever had, and what the checkout holds now.
+    candidates are every path the package ever had, and what the checkout holds now. Notes go
+    to ``journal``.
     """
     past = _git(cfg, "log", "-z", "--no-renames", "--name-only", "--format=", applied, "--", f"{PACKAGE}/").decode().split("\0")
     root = checkout / PACKAGE
     rels = {path.strip("\n").removeprefix(f"{PACKAGE}/") for path in past if path.strip("\n")}
     rels |= set(_walk(root))
     rels |= {str(parent) for rel in rels for parent in PurePosixPath(rel).parents[:-1]}
-    notes = []
     for rel in sorted(rels):
         target = cfg.home / rel
         # Behind a linked folder too: what counts is that the path in ~ leads to the checkout.
         if target.is_symlink() and Path(os.path.normpath(target.parent / os.readlink(target))) == root / rel:
+            journal.note(f"~/{rel}: removed its link to the checkout, because it is not a live file")
             target.unlink()
-            notes.append(f"~/{rel}: removed its link to the checkout, because it is not a live file")
-    return notes
 
 
 # --- state ---
@@ -687,6 +708,9 @@ def _systemctl(*args: str) -> None:
 def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path | None = None, reload: Callable[..., None] = _systemctl) -> Outcome:
     """Do one pass and record it.
 
+    What it returns stays in the journal until ``reported``, so that a stop in between, or a
+    failure after an undo, loses no note.
+
     Args:
         cfg: Paths and repo.
         approve: Decides whether a guarded commit was approved.
@@ -700,22 +724,29 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     backup = cfg.backup()
     journal = Journal.load(cfg, applied)
     if checkout is None:  # During install, a file in ~ was never one of our links.
-        out.notes += adopt_edits(cfg, journal)
-    out.notes += journal.unreported + roll_back(cfg, journal, backup)
-    out.notes += update_live(cfg, old, new, backup, journal)
+        adopt_edits(cfg, journal)
+    roll_back(cfg, journal, backup)
+    notes = update_live(cfg, old, new, backup, journal)
     unlink_removed(cfg, old.keys() - new.keys())
-    out.notes += link_home(cfg, backup, journal, checkout)
+    notes += link_home(cfg, backup, journal, checkout)
     if checkout is not None:
-        out.notes += unlink_checkout(cfg, checkout, out.applied)
+        unlink_checkout(cfg, checkout, out.applied, journal)
+    out.notes += journal.notes + notes
     own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
     if own is not None:
         _write(cfg.base / "apply-merged.py", own)
     if journal.reload or any(_is_unit(rel) and old.get(rel) != new.get(rel) for rel in old.keys() | new.keys()):
         reload("daemon-reload")
+    journal.finishing(out.notes)
     # Last, so a pass that failed part way is repeated in full.
     _save_json(cfg.base / "state.json", {**state, "applied": out.applied})
-    journal.clear()
+    journal.finished()
     return out
+
+
+def reported(cfg: Config) -> None:
+    """Forget the notes of the last pass. Call it once they are where you can read them."""
+    (cfg.base / "journal.json").unlink(missing_ok=True)
 
 
 def write_status(cfg: Config, *, out: Outcome | None = None, error: str | None = None) -> None:
@@ -822,7 +853,6 @@ def install(
         raise ApplyError(f"{checkout} is not a dotfiles checkout")
     cfg.base.mkdir(parents=True, exist_ok=True)
     cfg.base.chmod(0o700)
-    undone: list[str] = []
     removed: set[str] = set()
     journal: Journal | None = None
     if state_file.exists():
@@ -833,7 +863,7 @@ def install(
         if head is None or not is_ancestor(cfg, head, tip):
             raise ApplyError(f"the {cfg.branch} branch of {checkout} is not on GitHub's {cfg.branch}; update it first")
         base = head
-        Journal.load(cfg, base).clear()
+        reported(cfg)  # Whatever an earlier installation left does not count.
         first = last_approved(cfg, base, tip, approve, set())
         if not {SELF.removeprefix(f"{PACKAGE}/"), TIMER.removeprefix(f"{PACKAGE}/")} <= tree(cfg, first.applied).keys():
             raise ApplyError(f"the apply job itself is not on an approved commit yet ({first.why or 'merge its pull request first'})")
@@ -841,13 +871,13 @@ def install(
     found = local
     if journal is not None:
         # What an install that stopped part way wrote is not an edit of yours.
-        local, _, _ = undo_in_copy(cfg, journal, found)
+        local, _ = undo_in_copy(cfg, journal, found)
     subject = _printable(_git(cfg, "log", "-1", "--format=%s", base).decode(errors="replace").strip())
     edits = describe_edits(tree(cfg, base), local) or "\nNo local edits.\n"
     if not confirm(f"{edits}\nStarting point: {base[:12]} ({subject}), with the local edits above."):
         raise ApplyError("not confirmed, so nothing was changed")
     if journal is not None:  # Again, from the same files, now saving the edits that conflict.
-        _, undone, removed = undo_in_copy(cfg, journal, found, cfg.backup())
+        _, removed = undo_in_copy(cfg, journal, found, cfg.backup())
     # Built where agents cannot write, so nothing can be slipped in before it goes live.
     with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
         staged = Path(folder, "live")
@@ -858,11 +888,10 @@ def install(
         shutil.move(staged, cfg.live)
     if journal is not None:
         unlink_removed(cfg, removed)
-        undone += put_back(journal, "~", cfg.home)
-        journal.clear()  # This install reloads systemd whatever changed.
+        put_back(journal, "~", cfg.home, journal.note)
+        journal.finished()  # This install reloads systemd whatever changed.
     _save_json(state_file, {"applied": base, "accepted": [], "installed": False})
     out = run_pass(cfg, approve, checkout=checkout, reload=systemctl)
-    out.notes = undone + out.notes
     systemctl("daemon-reload")
     systemctl("enable", "--now", "apply-merged.timer")
     _save_json(state_file, {**_load_state(cfg, installing=True), "installed": True})
@@ -918,6 +947,7 @@ def main() -> int:
         return 1
     write_status(cfg, out=out)
     print(_describe(out))
+    reported(cfg)
     return 0
 
 

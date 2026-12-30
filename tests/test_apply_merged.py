@@ -90,10 +90,17 @@ class ApplyMerged(unittest.TestCase):
         return self.answer
 
     def install(self) -> Any:
-        return am.install(self.cfg, self.checkout, self.approve, self.systemctl, self.confirm)
+        out = am.install(self.cfg, self.checkout, self.approve, self.systemctl, self.confirm)
+        am.reported(self.cfg)
+        return out
 
     def run_pass(self) -> Any:
-        return am.run_pass(self.cfg, self.approve, reload=self.systemctl)
+        out = am.run_pass(self.cfg, self.approve, reload=self.systemctl)
+        am.reported(self.cfg)
+        return out
+
+    def broken_reload(self, *_args: str) -> None:
+        raise am.ApplyError("daemon-reload failed")
 
     # Install
     def test_install_moves_links_to_the_live_tree_and_starts_the_timer(self) -> None:
@@ -809,6 +816,78 @@ class ApplyMerged(unittest.TestCase):
         [saved] = [path for path in (self.cfg.base / "backup").rglob("l1") if path.is_file()]
         self.assertEqual(note, f"l1: something else is there now; what a stopped update moved away is in {saved}")
         self.assertEqual((saved.read_text(), (self.live / "l1/later").read_text()), ("mine\n", "later\n"))
+
+    def occupied(self) -> list[str]:
+        """Revert a failed pass whose undo cannot put two files back. Returns their notes' starts."""
+        self.install()
+        (self.live / "l1").write_text("mine\n")
+        (self.home / "h1").write_text("mine\n")
+        self.failed_pass({"l1/new": "n\n", "h1/new": "n\n"})
+        (self.live / "l1/later").write_text("later\n")
+        (self.home / "h1/later").write_text("later\n")
+        self.revert()
+        return ["l1: something else is there now", "~/h1: something else is there now"]
+
+    def assert_says_where(self, notes: list[str], starts: list[str]) -> None:
+        self.assertEqual([note.split(";")[0] for note in notes if "something else" in note], starts)
+        for note in notes:
+            if "something else" in note:
+                self.assertEqual(Path(note.split(" is in ")[1]).read_text(), "mine\n")
+
+    def test_notes_of_an_undo_survive_failures_until_they_are_reported(self) -> None:
+        starts = self.occupied()
+        for _ in range(2):
+            with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+                am.run_pass(self.cfg, self.approve, reload=self.broken_reload)
+        self.assert_says_where(self.run_pass().notes, starts)
+        self.assertEqual(self.run_pass().notes, [])
+
+    def test_notes_of_an_undo_survive_a_stop_at_any_change(self) -> None:
+        for first in range(1, 60):
+            with self.subTest(first=first):
+                self.setUp()
+                starts = self.occupied()
+                if not self.stop_at(first):
+                    break
+                self.assert_says_where(self.run_pass().notes, starts)
+        self.assertGreater(first, 5)
+        self.assertLess(first, 59)
+
+    def test_note_of_an_adopted_edit_survives_a_failure(self) -> None:
+        self.install()
+        (self.home / ".tmux.conf").unlink()
+        (self.home / ".tmux.conf").write_text("mine\n")
+        self.failed_pass({"x": "n\n"})
+        self.assertEqual(self.run_pass().notes, [".tmux.conf: kept your edit and restored its link"])
+        self.assertEqual(self.run_pass().notes, [])
+
+    def test_notes_of_a_retried_install_survive_another_failure(self) -> None:
+        (self.home / "h1").write_text("mine\n")
+        self.commit({"h1/new": "n\n", self.UNIT: "[Timer]\nOnBootSec=1\n"})
+        with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+            am.install(self.cfg, self.checkout, self.approve, self.broken_reload, self.confirm)
+        (self.home / "h1/later").write_text("later\n")
+        self.revert()
+        with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+            am.install(self.cfg, self.checkout, self.approve, self.broken_reload, self.confirm)
+        self.assert_says_where(self.install().notes, ["~/h1: something else is there now"])
+        self.assertEqual(self.run_pass().notes, [])
+
+    def test_notes_are_kept_until_the_status_is_written(self) -> None:
+        self.install()
+        (self.home / "h2").write_text("mine\n")
+        self.commit({"h2": "n\n"})
+        real = am.run_pass
+        run = mock.patch.object(am, "run_pass", lambda cfg: real(cfg, self.approve, reload=self.systemctl))
+        with run, mock.patch.object(am, "Config", return_value=self.cfg), mock.patch.object(am.sys, "argv", ["apply-merged"]), mock.patch("builtins.print"):
+            with mock.patch.object(am, "write_status", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+                am.main()
+            self.assertEqual(am.main(), 0)
+            [note] = json.loads(self.cfg.status.read_text())["notes"]
+            self.assertEqual(note.split(" to ")[0], "~/h2: moved")
+            self.assertEqual(Path(note.split(" to ")[1]).read_text(), "mine\n")
+            self.assertEqual(am.main(), 0)
+            self.assertEqual(json.loads(self.cfg.status.read_text())["notes"], [])
 
     def test_undo_puts_nothing_back_through_a_planted_link(self) -> None:
         self.install()
