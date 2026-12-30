@@ -72,7 +72,7 @@ home/                    mirrors ~
   .config/mise/          the tool list
   .config/git/           global ignore and pre-commit secret guard
   .claude/               Claude Code: CLAUDE.md, settings, hooks, skills, agents, commands
-  .config/systemd/user/  pr-reviewer timer (the PR review gate, see .claude/github.md)
+  .config/systemd/       the apply-merged job and its timer
 tests/                   shell tests for hooks (not linked into ~)
 install.sh
 ```
