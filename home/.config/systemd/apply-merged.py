@@ -745,7 +745,10 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
 
 
 def reported(cfg: Config) -> None:
-    """Forget the notes of the last pass. Call it once they are where you can read them."""
+    """Forget the notes of the last pass, once they are where you can read them.
+
+    Call it under the same lock as the pass, or it could delete the journal of the next one.
+    """
     (cfg.base / "journal.json").unlink(missing_ok=True)
 
 
@@ -917,6 +920,28 @@ def _describe(out: Outcome) -> str:
     return "\n".join([*lines, *(f"  {note}" for note in out.notes)])
 
 
+def _run(cfg: Config, args: argparse.Namespace) -> int:
+    """Do one command and report it. Call it with the lock held.
+
+    Reporting needs the lock too: it clears the journal, which by then could be that of
+    another pass, and it must not replace the status of a later one.
+    """
+    try:
+        if args.command == "accept":
+            accept(cfg, args.sha)
+            print("accepted; the next pass applies it")
+            return 0
+        out = install(cfg, args.checkout.resolve()) if args.command == "install" else run_pass(cfg)
+    except (ApplyError, OSError) as error:
+        print(f"apply-merged: {error}", file=sys.stderr)
+        write_status(cfg, error=str(error))
+        return 1
+    write_status(cfg, out=out)
+    print(_describe(out))
+    reported(cfg)
+    return 0
+
+
 def main() -> int:
     """Command-line entry point."""
     parser = argparse.ArgumentParser(description="Apply dotfiles the owner merged on GitHub to this machine.")
@@ -936,19 +961,10 @@ def main() -> int:
         cfg.base.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (cfg.base / "lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if args.command == "accept":
-                accept(cfg, args.sha)
-                print("accepted; the next pass applies it")
-                return 0
-            out = install(cfg, args.checkout.resolve()) if args.command == "install" else run_pass(cfg)
-    except (ApplyError, OSError) as error:
+            return _run(cfg, args)
+    except OSError as error:  # No lock, or no status file.
         print(f"apply-merged: {error}", file=sys.stderr)
-        write_status(cfg, error=str(error))
         return 1
-    write_status(cfg, out=out)
-    print(_describe(out))
-    reported(cfg)
-    return 0
 
 
 if __name__ == "__main__":

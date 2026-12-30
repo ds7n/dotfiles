@@ -1,6 +1,7 @@
 """Tests for home/.config/systemd/apply-merged.py against real git repos and a fake home."""
 
 import contextlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -880,14 +881,41 @@ class ApplyMerged(unittest.TestCase):
         real = am.run_pass
         run = mock.patch.object(am, "run_pass", lambda cfg: real(cfg, self.approve, reload=self.systemctl))
         with run, mock.patch.object(am, "Config", return_value=self.cfg), mock.patch.object(am.sys, "argv", ["apply-merged"]), mock.patch("builtins.print"):
-            with mock.patch.object(am, "write_status", side_effect=InterruptedError), self.assertRaises(InterruptedError):
-                am.main()
+            with mock.patch.object(am, "write_status", side_effect=OSError("disk full")):
+                self.assertEqual(am.main(), 1)
             self.assertEqual(am.main(), 0)
             [note] = json.loads(self.cfg.status.read_text())["notes"]
             self.assertEqual(note.split(" to ")[0], "~/h2: moved")
             self.assertEqual(Path(note.split(" to ")[1]).read_text(), "mine\n")
             self.assertEqual(am.main(), 0)
             self.assertEqual(json.loads(self.cfg.status.read_text())["notes"], [])
+
+    def test_reporting_happens_before_another_pass_can_start(self) -> None:
+        self.install()
+        out = am.Outcome(self.first)
+        results = {"done": lambda *_: out, "failed": mock.Mock(side_effect=am.ApplyError("no"))}
+        cases = [("run", "done", ["write_status", "reported"]), ("install", "done", ["write_status", "reported"]), ("run", "failed", ["write_status"]), ("install", "failed", ["write_status"])]
+        for command, result, expected in cases:
+            with self.subTest(command=command, result=result), contextlib.ExitStack() as stack:
+                locked: list[str] = []
+
+                def spy(name: str) -> Any:
+                    def call(*_args: Any, **_kwargs: Any) -> None:
+                        with (self.cfg.base / "lock").open("w") as lock, self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked.append(name)
+
+                    return call
+
+                for name in ("write_status", "reported"):
+                    stack.enter_context(mock.patch.object(am, name, spy(name)))
+                for name in ("run_pass", "install"):
+                    stack.enter_context(mock.patch.object(am, name, results[result]))
+                stack.enter_context(mock.patch.object(am, "Config", return_value=self.cfg))
+                stack.enter_context(mock.patch.object(am.sys, "argv", ["apply-merged", command]))
+                stack.enter_context(mock.patch("builtins.print"))
+                self.assertEqual(am.main(), 0 if result == "done" else 1)
+                self.assertEqual(locked, expected)
 
     def test_undo_puts_nothing_back_through_a_planted_link(self) -> None:
         self.install()
