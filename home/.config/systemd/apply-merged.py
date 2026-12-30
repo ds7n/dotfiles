@@ -633,31 +633,6 @@ def _set_aside(cfg: Config, path: Path, backup: Path, journal: Journal | None = 
     return f"~/{path.relative_to(cfg.home)}: moved to {saved}"
 
 
-def _path_inside(link: Path, root: Path, *, to_end: bool = False) -> str | None:
-    """Return the path below ``root`` that a link names, or None if it does not lead there.
-
-    The way to ``root`` is followed on disk. From there on it is only text: a link inside
-    ``root`` can neither hide that the way goes through it nor make another place count as it.
-    A link that the way ends at is followed only with ``to_end``.
-    """
-    root = Path(os.path.realpath(root.parent)) / root.name
-    here = Path(os.path.realpath(link.parent))
-    todo = list(reversed(Path(os.readlink(link)).parts))
-    followed = 0
-    while todo:
-        part = todo.pop()
-        here = here.parent if part == ".." else here / part  # An absolute part replaces it.
-        if here == root:
-            return os.path.normpath(Path(*reversed(todo)))
-        if (todo or to_end) and here.is_symlink():
-            followed += 1
-            if followed > 40:  # What Linux allows; it is a loop.
-                return None
-            todo += reversed(Path(os.readlink(here)).parts)
-            here = here.parent
-    return None
-
-
 def link_home(cfg: Config, backup: Path, journal: Journal, checkout: Path | None = None) -> list[str]:
     """Link every live file into ~. Anything else in the way is moved to the backup folder.
 
@@ -665,8 +640,9 @@ def link_home(cfg: Config, backup: Path, journal: Journal, checkout: Path | None
         cfg: Paths.
         backup: Where to move what is in the way.
         journal: Records each move before it is made.
-        checkout: A checkout whose links are replaced without a backup (they are links to
-            the same files this tree now serves).
+        checkout: The checkout ~ linked into until now. Replacing a link that reads like one
+            to the same file there is what an install is for: it gets no note, and an undo
+            does not bring it back.
     """
     notes = []
     for rel in _live_files(cfg):
@@ -675,10 +651,12 @@ def link_home(cfg: Config, backup: Path, journal: Journal, checkout: Path | None
         if blocked is not None:
             notes.append(_set_aside(cfg, blocked, backup, journal))
         if target.is_symlink():
-            points_to = Path(os.path.normpath(target.parent / os.readlink(target)))
-            if points_to == source:
+            text = os.readlink(target)
+            if text == str(source):
                 continue
-            if checkout is None or _path_inside(target, checkout / PACKAGE) != rel:
+            if checkout is not None and os.path.normpath(target.parent / text) == str(checkout / PACKAGE / rel):
+                _set_aside(cfg, target, backup)
+            else:
                 notes.append(_set_aside(cfg, target, backup, journal))
         elif target.is_dir() and not any(target.iterdir()):
             target.rmdir()
@@ -701,33 +679,23 @@ def unlink_removed(cfg: Config, removed: set[str]) -> None:
             target.unlink()
 
 
-def unlink_checkout(cfg: Config, checkout: Path, applied: str, backup: Path, journal: Journal) -> list[str]:
-    """Remove links in ~ that still go through the checkout, for files that are not live.
+def clear_leftovers(cfg: Config, checkout: Path, applied: str, backup: Path, journal: Journal) -> list[str]:
+    """Move every link in ~ that this job did not make, at a path of the package, to the backup.
 
-    Such a link would let the checkout, which agents can write, keep deciding what runs. The
-    candidates are every path the package ever had, and what the checkout holds now. Only a
-    link straight to its own file in the checkout is deleted, with a note in ``journal``. Any
-    other may be yours, so it is moved to the backup, or the linked folder it is behind is,
-    which returns a note.
+    Such a link may lead into the checkout, which agents can write and which would then keep
+    deciding what runs. Where it leads is not asked: there are too many ways to hide that. The
+    paths are all the package ever had, all the checkout holds now, and the folders above them,
+    which come first, so nothing is moved from behind a linked folder. Returns notes.
     """
     past = _git(cfg, "log", "-z", "--no-renames", "--name-only", "--format=", applied, "--", f"{PACKAGE}/").decode().split("\0")
-    root = checkout / PACKAGE
     rels = {path.strip("\n").removeprefix(f"{PACKAGE}/") for path in past if path.strip("\n")}
-    rels |= set(_walk(root))
+    rels |= set(_walk(checkout / PACKAGE))
     rels |= {str(parent) for rel in rels for parent in PurePosixPath(rel).parents[:-1]}
     notes = []
-    for rel in sorted(rels):
+    for rel in sorted(rels, key=lambda rel: PurePosixPath(rel).parts):
         target = cfg.home / rel
-        if not target.is_symlink() or os.readlink(target) == str(cfg.live / PACKAGE / rel):
-            continue
-        if _path_inside(target, root, to_end=True) is None:
-            continue
-        linked = _blocked(cfg.home, rel)
-        if linked is not None or _path_inside(target, root) != rel:
-            notes.append(_set_aside(cfg, linked or target, backup, journal))
-            continue
-        journal.note(f"~/{rel}: removed its link to the checkout, because it is not a live file")
-        target.unlink()
+        if target.is_symlink() and os.readlink(target) != str(cfg.live / PACKAGE / rel):
+            notes.append(_set_aside(cfg, target, backup, journal))
     return notes
 
 
@@ -782,7 +750,7 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     unlink_removed(cfg, old.keys() - new.keys())
     notes += link_home(cfg, backup, journal, checkout)
     if checkout is not None:
-        notes += unlink_checkout(cfg, checkout, out.applied, backup, journal)
+        notes += clear_leftovers(cfg, checkout, out.applied, backup, journal)
     out.notes += journal.notes + notes
     own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
     if own is not None:
