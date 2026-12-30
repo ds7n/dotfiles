@@ -566,18 +566,17 @@ class _Pass:
         Many editors save by replacing the file, which turns the link into a regular file.
         """
         left: dict[str, str | None] = {}
-        merged = self.state["versions"].get(self.version, {}).get("merged", [])
+        live = self.state["versions"].get(self.version, {})
+        # Saved before the last switch, it is an edit of the version from before. Unknown after a kill: then all may be.
+        early = set(live.get("merged", [])) & set(live.get("early", live.get("merged", [])))
         before = self.state["versions"].get(self._replaced(), {}).get("left", {})
-        switched = self.cfg.root.lstat().st_mtime_ns if self.version else 0
         for rel, mine in self.local.items():
             if rel not in self.state["links"]:
                 continue
             try:
                 with _parent(self.cfg.home, rel) as (folder, name):
                     if _kind(name, folder) == stat.S_IFREG and _read(name, folder):
-                        # Saved before the last switch, it is an edit of the version from before.
-                        early = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mtime_ns < switched
-                        left[rel] = (early and rel in merged and before.get(rel)) or mine.mark
+                        left[rel] = (rel in early and before.get(rel)) or mine.mark
             except (BlockedError, FileNotFoundError):
                 continue
             except OSError as error:
@@ -619,7 +618,10 @@ class _Pass:
                         mine[rel] = entry
                     else:
                         del mine[rel]
-                elif entry and live and entry != live:
+                elif entry and live and entry == live:
+                    if entry.perm is not None and live.perm is not None:  # The same text, but maybe made private.
+                        mine[rel] = replace(live, perm=live.perm & entry.perm)
+                elif entry and live:
                     base = _read(self.cfg.versions / info["base"] / rel) if info.get("base") else None
                     # Edited since, it is no base any more: the merge would undo that edit.
                     both = _merge(self.cfg, base, live, entry, rel) if base and base.mark == left.get(rel) else None
@@ -672,6 +674,7 @@ class _Pass:
             spare.rename(cfg.versions / BEFORE)
         else:
             spare.replace(cfg.root)
+        versions[name]["early"] = [rel for rel in self.state["links"] if self._is_saved_over(rel)]
         self.version, self.applied, self.local = name, sha, files
 
     def link_home(self) -> None:
@@ -704,6 +707,14 @@ class _Pass:
             except (BlockedError, OSError) as error:
                 self.notes.append(f"~/{rel}: not linked: {error}")
         self.state |= {"links": sorted(self.linked | linked & wanted), "linking": sorted(stale)}
+
+    def _is_saved_over(self, rel: str) -> bool:
+        """Whether a regular file is where a link was."""
+        try:
+            with _parent(self.cfg.home, rel) as (folder, name):
+                return _kind(name, folder) == stat.S_IFREG
+        except (BlockedError, OSError):
+            return False
 
     def _is_linked(self, rel: str) -> bool | None:
         """Whether a path in ~ is the link this job makes. None if that can't be seen now."""
@@ -769,12 +780,14 @@ class _Pass:
 
     def prune(self) -> None:
         """Delete the oldest versions, and the oldest folders with what was moved out of ~."""
-        names = sorted(name for name in self.state["versions"] if name not in (self.version, BEFORE))
+        # A stopped pass can leave a record without a folder.
+        there = [name for name in self.state["versions"] if (self.cfg.versions / name).is_dir()]
+        names = sorted(name for name in there if name not in (self.version, BEFORE))
         taken = [name for name in names if self.state["versions"][name].get("taken")]
         whole = [name for name in names if name not in taken]
         gone = [*whole[: -(KEEP_VERSIONS - 1)], *taken[:-KEEP_VERSIONS]]
         known = self.state["versions"].items()
-        self.state["versions"] = {name: info for name, info in known if name not in gone and (self.cfg.versions / name).is_dir()}
+        self.state["versions"] = {name: info for name, info in known if name in there and name not in gone}
         self.save()  # First, or half a deleted version would look like the user's work.
         for name in gone:
             shutil.rmtree(self.cfg.versions / name, ignore_errors=True)

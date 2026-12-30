@@ -637,6 +637,55 @@ class ApplyMerged(unittest.TestCase):
         self.run_pass()
         self.assertEqual((self.read(".tmux.conf"), self.saved()), ("merged\nand edited\n", {}))
 
+    def test_edit_with_an_old_timestamp_saved_after_an_update_is_live(self) -> None:
+        self.install()
+        self.commit({".tmux.conf": "merged\n"})
+        self.run_pass()
+        self.replace(".tmux.conf", "merged\nand edited\n")
+        os.utime(self.home / ".tmux.conf", (1, 1))
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), self.saved()), ("merged\nand edited\n", {}))
+
+    def test_save_over_the_link_at_the_last_moment_before_the_switch_meets_the_merge(self) -> None:
+        self.install()
+        self.commit({".tmux.conf": "merged\n"})
+        real = Path.replace
+
+        def late(path: Path, target: Any) -> Any:
+            if path.name == ".next":
+                self.replace(".tmux.conf", "editor\n")
+            return real(path, target)
+
+        with mock.patch.object(Path, "replace", late):
+            self.run_pass()
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), self.saved()), ("merged\n", {".tmux.conf": "editor\n"}))
+
+    def test_same_text_made_private_during_the_switch_stays_private(self) -> None:
+        self.install()
+        self.commit({".tmux.conf": "merged\n"})
+
+        def change() -> None:
+            (self.home / ".tmux.conf").write_text("merged\n")
+            (self.home / ".tmux.conf").chmod(0o600)
+
+        self.during_switch(change)
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), (self.home / ".tmux.conf").stat().st_mode & 0o777), ("merged\n", 0o600))
+
+    def test_stopped_build_does_not_push_out_a_version(self) -> None:
+        self.install()
+        with mock.patch.object(am, "KEEP_VERSIONS", 3):
+            for text in ("0\n", "1\n"):
+                self.commit({".vimrc": text})
+                self.run_pass()
+            self.commit({".vimrc": "2\n"})
+            with mock.patch.object(Path, "rename", side_effect=RuntimeError("stopped")), self.assertRaisesRegex(RuntimeError, "stopped"):
+                self.run_pass()
+            self.run_pass()
+        kept = sorted(p.read_text() for p in self.cfg.versions.glob("*/.vimrc"))
+        self.assertEqual(kept, ["0\n", "1\n", "2\n"])
+
     def test_deletion_during_a_switch_survives_a_stopped_pass(self) -> None:
         self.install()
         self.commit({".other": "x\n"})
