@@ -430,6 +430,33 @@ class ApplyMerged(unittest.TestCase):
             got = am._as_private_as(am.Entry(git_mode, b""), am.Entry("100644", b"", local)).perm
             self.assertEqual(oct(got), oct(want), (git_mode, oct(local)))
 
+    def test_undo_gives_no_more_readers_than_the_file_had_or_has(self) -> None:
+        self.install()
+        path = self.live / ".tmux.conf"
+        for was, now, want in ((0o600, 0o644, 0o600), (0o644, 0o600, 0o600), (0o640, 0o644, 0o640), (0o644, 0o644, 0o644)):
+            with self.subTest(was=oct(was), now=oct(now)):
+                path.write_text("private\n")
+                path.chmod(was)
+                self.failed_pass({".tmux.conf": None})
+                path.write_text("other\n")
+                path.chmod(now)
+                self.revert()
+                self.run_pass()
+                self.assertEqual((path.read_text(), oct(self.mode(".tmux.conf"))), ("private\n", oct(want)))
+
+    def test_undo_that_merges_keeps_the_recorded_privacy(self) -> None:
+        self.install()
+        path = self.live / ".tmux.conf"
+        path.write_text(self.TEXT.replace("one", "secret"))
+        path.chmod(0o600)
+        self.failed_pass({".tmux.conf": self.TEXT.replace("three", "THREE")})
+        path.write_text(path.read_text().replace("five", "FIVE"))
+        path.chmod(0o644)
+        self.revert()
+        self.run_pass()
+        self.assertEqual(path.read_text(), "secret\ntwo\nthree\nfour\nFIVE\n")
+        self.assertEqual(oct(self.mode(".tmux.conf")), oct(0o600))
+
     def test_sandbox_placeholder_over_a_link_is_not_an_edit(self) -> None:
         self.install()
         self.replace(".tmux.conf", "")

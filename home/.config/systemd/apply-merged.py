@@ -225,12 +225,13 @@ def _read(path: Path) -> Entry | None:
     return Entry("100755" if perm & 0o100 else "100644", path.read_bytes(), perm)
 
 
-def _as_private_as(entry: Entry, local: Entry | None) -> Entry:
-    """Give a new version of a file no more readers than the copy it replaces has."""
-    if entry.mode == "120000" or local is None or local.perm is None:
+def _as_private_as(entry: Entry, *copies: Entry | None) -> Entry:
+    """Give a version of a file no more readers than any of these copies, or its own record, has."""
+    perms = [copy.perm for copy in (entry, *copies) if copy is not None and copy.perm is not None]
+    if entry.mode == "120000" or not perms:
         return entry
     wide = 0o755 if entry.mode == "100755" else 0o644
-    readers = sum(wide & (0o7 << shift) for shift in (3, 0) if local.perm & (0o4 << shift))
+    readers = sum(wide & (0o7 << shift) for shift in (3, 0) if all(perm & (0o4 << shift) for perm in perms))
     return replace(entry, perm=wide & 0o700 | readers)
 
 
@@ -413,7 +414,7 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
         if edited and target is not None and base is not None and local is not None:
             merged = _merge(cfg, base, target, local, rel)
             if merged is not None:
-                merged = _as_private_as(merged, local)
+                merged = _as_private_as(merged, local, target)
                 if journal is not None:
                     journal.add(rel, local, merged)
                 _write(path, merged)
