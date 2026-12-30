@@ -34,12 +34,14 @@ class StopCheck(unittest.TestCase):
         }
         done = subprocess.run(
             [sys.executable, "-I", str(HOOK), "-m", mode],
+            timeout=20,
             input=raw if raw is not None else json.dumps(payload),
             capture_output=True,
             text=True,
             check=True,
             env={**os.environ, "XDG_STATE_HOME": str(self.dir / "state")},
         )
+        self.stderr = done.stderr
         return json.loads(done.stdout) if done.stdout.strip() else None
 
     def logged(self) -> list[dict[str, Any]]:
@@ -52,6 +54,22 @@ class StopCheck(unittest.TestCase):
 
     def test_closed_brief_disarms(self) -> None:
         self.assertIsNone(self.run_hook("Want me to look?", row(APPROVED), row("BRIEF CLOSED: export-csv")))
+        self.assertEqual(self.logged(), [])
+
+    def test_closing_another_brief_leaves_the_active_one_armed(self) -> None:
+        both = (row("BRIEF APPROVED: a"), row("BRIEF APPROVED: b"))
+        for closed, active in (("a", "b"), ("b", "a"), ("never-approved", "b")):
+            self.assertIsNotNone(self.run_hook("Paused.", *both, row(f"BRIEF CLOSED: {closed}")), closed)
+            self.assertEqual(self.logged()[-1]["brief"], active)
+
+    def test_closing_every_brief_disarms(self) -> None:
+        before = ("BRIEF APPROVED: a", "BRIEF APPROVED: b", "BRIEF CLOSED: a", "BRIEF CLOSED: b")
+        self.assertIsNone(self.run_hook("Paused.", *map(row, before)))
+        self.assertEqual(self.logged(), [])
+
+    def test_approving_again_does_not_need_closing_twice(self) -> None:
+        before = ("BRIEF APPROVED: a", "BRIEF APPROVED: a", "BRIEF CLOSED: a")
+        self.assertIsNone(self.run_hook("Paused.", *map(row, before)))
         self.assertEqual(self.logged(), [])
 
     def test_marker_from_subagent_user_or_mid_line_does_not_arm(self) -> None:
@@ -125,6 +143,66 @@ class StopCheck(unittest.TestCase):
         self.assertIsNone(self.run_hook("", raw="not json"))
         self.assertIsNone(self.run_hook("Hi", transcript_path="/nonexistent"))
         self.assertIsNone(self.run_hook("Hi", "{broken \"assistant\"", row(APPROVED)[:-5]))
+
+    # The log: the hook runs outside the sandbox, so it must not be steered through a link.
+    def assert_refused(self) -> None:
+        """A stop whose log is refused is still judged, and says why it was not logged."""
+        out = self.run_hook("The PR is open.", row(APPROVED))
+        assert out is not None
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("stop-check: not logged:", self.stderr)
+
+    def victim(self) -> Path:
+        path = self.dir / "victim"
+        path.write_text("precious\n")
+        self.log.parent.mkdir(parents=True)
+        return path
+
+    def test_log_that_is_a_symlink_is_not_written_through(self) -> None:
+        victim = self.victim()
+        self.log.symlink_to(victim)
+        self.assert_refused()
+        self.assertEqual(victim.read_text(), "precious\n")
+
+    def test_dangling_log_symlink_creates_nothing(self) -> None:
+        self.log.parent.mkdir(parents=True)
+        self.log.symlink_to(self.dir / "new-file")
+        self.assert_refused()
+        self.assertFalse((self.dir / "new-file").exists())
+
+    def test_linked_state_folder_is_not_written_into(self) -> None:
+        other = self.dir / "other"
+        other.mkdir()
+        (other / "log.jsonl").write_text("precious\n")
+        self.log.parent.parent.mkdir()
+        self.log.parent.symlink_to(other)
+        self.assert_refused()
+        self.assertEqual([(p.name, p.read_text()) for p in other.iterdir()], [("log.jsonl", "precious\n")])
+
+    def test_dangling_state_folder_link_creates_nothing(self) -> None:
+        self.log.parent.parent.mkdir()
+        self.log.parent.symlink_to(self.dir / "new-folder")
+        self.assert_refused()
+        self.assertFalse((self.dir / "new-folder").exists())
+
+    def test_hard_linked_log_is_not_written_to(self) -> None:
+        victim = self.victim()
+        os.link(victim, self.log)
+        self.assert_refused()
+        self.assertEqual(victim.read_text(), "precious\n")
+
+    def test_pipe_as_log_does_not_hang_the_stop(self) -> None:
+        self.log.parent.mkdir(parents=True)
+        os.mkfifo(self.log)
+        self.assert_refused()
+
+    def test_log_appends_and_a_linked_parent_of_the_state_folder_is_fine(self) -> None:
+        (self.dir / "real").mkdir()
+        (self.dir / "state").symlink_to(self.dir / "real")
+        for _ in range(2):
+            self.run_hook("The PR is open.", row(APPROVED))
+        self.assertEqual([r["why"] for r in self.logged()], ["no-reason", "no-reason"])
+        self.assertEqual(self.stderr, "")
 
 
 if __name__ == "__main__":

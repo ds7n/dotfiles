@@ -513,6 +513,163 @@ class ApplyMerged(unittest.TestCase):
             self.run_pass()
         self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), "rules\nsecurity fix\n")
 
+    # Executable bit
+    def test_merge_keeps_a_locally_changed_executable_bit(self) -> None:
+        self.install()
+        (self.live / ".tmux.conf").chmod(0o755)
+        self.commit({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
+        self.assertEqual(self.run_pass().notes, [".tmux.conf: merged with your local edits"])
+        self.assertEqual((self.mode(".tmux.conf"), (self.home / ".tmux.conf").read_text()), (0o755, "one\ntwo\nthree\nfour\nFIVE\n"))
+
+    def test_merge_takes_an_upstream_executable_bit_and_keeps_the_local_text(self) -> None:
+        self.install()
+        (self.live / ".tmux.conf").write_text("ONE\ntwo\nthree\nfour\nfive\n")
+        (self.up / "home/.tmux.conf").chmod(0o755)
+        self.commit({})
+        self.run_pass()
+        self.assertEqual((self.mode(".tmux.conf"), (self.home / ".tmux.conf").read_text()), (0o755, "ONE\ntwo\nthree\nfour\nfive\n"))
+
+    def test_merge_mode_is_three_way(self) -> None:
+        for base, new, local, want in (
+            ("100644", "100644", "100644", "100644"), ("100644", "100644", "100755", "100755"),
+            ("100644", "100755", "100644", "100755"), ("100644", "100755", "100755", "100755"),
+            ("100755", "100755", "100644", "100644"), ("100755", "100644", "100755", "100644"),
+        ):
+            self.cfg.base.mkdir(parents=True, exist_ok=True)
+            self.git("init", "-q", "--bare", str(self.cfg.base / "dotfiles.git"))
+            got = am._merge(self.cfg, am.Entry(base, b"a\n"), am.Entry(new, b"a\n"), am.Entry(local, b"a\n"), "f")
+            self.assertEqual(got, am.Entry(want, b"a\n"), (base, new, local))
+
+    # A pass that stops part way
+    TEXT = "one\ntwo\nthree\nfour\nfive\n"
+    UNIT = ".config/systemd/user/apply-merged.timer"
+
+    def failed_pass(self, files: dict[str, str | None]) -> None:
+        """Commit ``files`` (with a unit change) and fail after the live tree was written."""
+
+        def broken(*_args: str) -> None:
+            raise am.ApplyError("daemon-reload failed")
+
+        self.commit({**files, self.UNIT: "[Timer]\nOnBootSec=1\n"})
+        with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+            am.run_pass(self.cfg, self.approve, reload=broken)
+        self.calls.clear()
+
+    def revert(self) -> str:
+        self.git("revert", "--no-edit", "HEAD")
+        return self.git("rev-parse", "HEAD")
+
+    def test_reverted_change_of_a_failed_pass_does_not_stay(self) -> None:
+        self.install()
+        self.failed_pass({".tmux.conf": "bad\n", ".newrc": "new\n", ".claude/CLAUDE.md": None})
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "bad\n")
+        sha = self.revert()
+        out = self.run_pass()
+        self.assertEqual((out.applied, out.notes), (sha, []))
+        self.assertEqual((self.home / ".tmux.conf").read_text(), self.TEXT)
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), "rules\n")
+        self.assertFalse((self.live / ".newrc").exists())
+        self.assertFalse((self.home / ".newrc").is_symlink())
+        self.assertEqual((self.home / self.UNIT).read_text(), "[Timer]\n")
+        self.assertEqual(self.calls, [("daemon-reload",)])
+
+    def test_reverting_a_failed_pass_keeps_the_edit_it_had_merged(self) -> None:
+        self.install()
+        (self.live / ".tmux.conf").write_text("ONE\ntwo\nthree\nfour\nfive\n")
+        (self.live / ".tmux.conf").chmod(0o600)
+        self.failed_pass({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
+        self.revert()
+        self.run_pass()
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "ONE\ntwo\nthree\nfour\nfive\n")
+        self.assertEqual(self.mode(".tmux.conf"), 0o600)
+
+    def test_reverting_a_failed_pass_brings_back_the_edit_that_conflicted(self) -> None:
+        self.install()
+        (self.live / ".tmux.conf").write_text("mine\n")
+        self.failed_pass({".tmux.conf": "theirs\n"})
+        self.revert()
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "mine\n")
+
+    def test_edit_made_after_a_failed_pass_survives_the_revert(self) -> None:
+        self.install()
+        self.failed_pass({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
+        self.replace(".tmux.conf", "ONE\ntwo\nthree\nfour\nFIVE\n")
+        self.revert()
+        self.run_pass()
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "ONE\ntwo\nthree\nfour\nfive\n")
+
+    def test_edit_that_cannot_be_separated_from_a_failed_pass_is_saved(self) -> None:
+        self.install()
+        self.failed_pass({".tmux.conf": "theirs\n"})
+        (self.live / ".tmux.conf").write_text("mine\n")
+        self.revert()
+        note = self.run_pass().notes[0]
+        self.assertEqual((self.home / ".tmux.conf").read_text(), self.TEXT)
+        self.assertEqual(Path(note.split("saved in ")[1]).read_text(), "mine\n")
+
+    def test_file_deleted_after_a_failed_pass_stays_deleted(self) -> None:
+        self.install()
+        self.failed_pass({".tmux.conf": "bad\n"})
+        (self.live / ".tmux.conf").unlink()
+        self.revert()
+        self.run_pass()
+        self.assertFalse((self.home / ".tmux.conf").exists())
+
+    def test_later_change_after_a_failed_pass_is_not_merged_with_it(self) -> None:
+        self.install()
+        self.failed_pass({".tmux.conf": "ONE\ntwo\nthree\nfour\nfive\n"})
+        self.commit({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "one\ntwo\nthree\nfour\nFIVE\n")
+
+    def test_failed_pass_is_finished_by_the_next_one(self) -> None:
+        self.install()
+        (self.live / ".tmux.conf").write_text("ONE\ntwo\nthree\nfour\nfive\n")
+        self.failed_pass({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n", ".newrc": "new\n"})
+        self.assertEqual(self.run_pass().notes, [".tmux.conf: merged with your local edits"])
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "ONE\ntwo\nthree\nfour\nFIVE\n")
+        self.assertEqual((self.home / ".newrc").read_text(), "new\n")
+        self.assertEqual(self.calls, [("daemon-reload",)])
+
+    def test_stop_between_two_writes_is_undone_after_a_revert(self) -> None:
+        self.install()
+        self.commit({".claude/CLAUDE.md": "bad\n", ".tmux.conf": "bad\n"})
+        write = am._write
+
+        def fails_on_tmux(path: Path, entry: Any) -> None:
+            if path == self.live / ".tmux.conf":
+                raise OSError("disk full")
+            write(path, entry)
+
+        with mock.patch.object(am, "_write", fails_on_tmux), self.assertRaisesRegex(OSError, "disk full"):
+            self.run_pass()
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), "bad\n")
+        self.revert()
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), "rules\n")
+        self.assertEqual((self.home / ".tmux.conf").read_text(), self.TEXT)
+
+    def test_record_left_by_a_finished_pass_is_ignored(self) -> None:
+        self.install()
+        sha = self.commit({".tmux.conf": "new\n"})
+        with mock.patch.object(am.Path, "unlink", autospec=True, side_effect=lambda path, **_: None):
+            self.run_pass()
+        self.assertEqual(self.run_pass().applied, sha)
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "new\n")
+
+    def test_retried_install_does_not_call_a_half_applied_change_an_edit(self) -> None:
+        def broken(*_args: str) -> None:
+            raise am.ApplyError("daemon-reload failed")
+
+        self.commit({".tmux.conf": "bad\n", self.UNIT: "[Timer]\nOnBootSec=1\n"})
+        with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+            am.install(self.cfg, self.checkout, self.approve, broken, self.confirm)
+        self.revert()
+        self.install()
+        self.assertIn("No local edits.", self.shown[1])
+        self.assertEqual((self.home / ".tmux.conf").read_text(), self.TEXT)
+
     # Links
     def test_folder_becomes_a_file_and_back(self) -> None:
         self.install()

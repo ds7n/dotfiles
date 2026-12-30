@@ -3,7 +3,7 @@
 
 Runs as a Claude Code hook on ``Stop`` and on ``PreToolUse`` for ``AskUserQuestion``.
 A session is armed by a line ``BRIEF APPROVED: <slug>`` in the agent's own message and
-disarmed by ``BRIEF CLOSED: <slug>`` (see ~/.claude/brief.md). Before approval the check
+disarmed by ``BRIEF CLOSED: <slug>`` with the same slug (see ~/.claude/brief.md). Before approval the check
 does nothing: stopping to talk is what design is for.
 
 Armed, the final message must carry a line ``Stop: <reason>`` with a reason from REASONS,
@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -90,21 +91,24 @@ def assistant_texts(lines: Iterable[str]) -> Iterator[str]:
 
 
 def armed_brief(texts: Iterable[str], last: str) -> str | None:
-    """Return the approved brief's name, or None.
+    """Return the latest approved brief that is still open, or None.
 
     Args:
         texts: Earlier messages, oldest first. They may or may not include ``last``.
         last: The final message. A brief closed in it still counts as open for this
             stop, so closing a brief does not skip the check on its own debrief.
     """
-    brief: str | None = None
+    briefs: list[str] = []  # Still open, latest approval last.
     for text in texts:
         if text.strip() == last.strip():
             continue
         for kind, name in _MARKER.findall(text):
-            brief = name if kind == "APPROVED" else None
-    opened = [name for kind, name in _MARKER.findall(last) if kind == "APPROVED"]
-    return opened[-1] if opened else brief
+            if name in briefs:
+                briefs.remove(name)
+            if kind == "APPROVED":
+                briefs.append(name)
+    briefs += [name for kind, name in _MARKER.findall(last) if kind == "APPROVED"]
+    return briefs[-1] if briefs else None
 
 
 def _outside_code(text: str) -> str:
@@ -157,11 +161,34 @@ def _read_lines(path: str) -> Iterator[str]:
         yield from handle
 
 
-def _log(entry: dict[str, Any]) -> None:
+def _open_log() -> int:
+    """Open the log for appending, refusing anything that could aim the write elsewhere.
+
+    The hook runs outside the agent's sandbox, so a link planted at the log or its folder
+    would otherwise have it append to another file of yours.
+    """
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(STATE / "log.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry) + "\n")
+    folder = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # Non-blocking, so a pipe planted here cannot stall the stop.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open("log.jsonl", flags, 0o600, dir_fd=folder)
+    finally:
+        os.close(folder)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise OSError("log.jsonl is not a plain file with a single name")
+    return fd
+
+
+def _log(entry: dict[str, Any]) -> None:
+    """Append one entry, or say why not: an unwritable log must not change the verdict."""
+    try:
+        with os.fdopen(_open_log(), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\n")
+    except OSError as error:
+        print(f"stop-check: not logged: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 def run_hook(event: dict[str, Any], mode: str) -> dict[str, Any] | None:

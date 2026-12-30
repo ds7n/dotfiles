@@ -11,13 +11,15 @@ One pass:
      GitHub says the owner merged its pull request. Stop at the first that does not.
   3. Bring the live tree (~/.local/share/dotfiles-live) to the last approved commit.
      Local edits there are kept, merged three ways; on a conflict the merged version wins
-     and the local copy is saved in ~/.ssh/apply-merged/backup.
+     and the local copy is saved in ~/.ssh/apply-merged/backup. What a pass changes is
+     recorded until it finishes; the next pass first undoes one that stopped part way.
   4. Link the live files into ~ and write a status file agents can read.
 
 Commands: run (default), install, status, accept SHA. Standard library only.
 """
 
 import argparse
+import base64
 import difflib
 import fcntl
 import fnmatch
@@ -248,6 +250,52 @@ def _write(path: Path, entry: Entry) -> None:
     temp.replace(path)
 
 
+def _pack(entry: Entry | None) -> list[Any] | None:
+    return None if entry is None else [entry.mode, base64.b64encode(entry.data).decode(), entry.perm]
+
+
+def _unpack(saved: list[Any] | None) -> Entry | None:
+    return None if saved is None else Entry(saved[0], base64.b64decode(saved[1]), saved[2])
+
+
+@dataclass
+class Journal:
+    """What a pass changed in the live tree, kept until that pass is recorded.
+
+    Attributes:
+        path: The file it is kept in.
+        applied: The commit the pass started from. A record from another one is stale.
+        files: What each path held before the pass, and what the pass wrote there.
+    """
+
+    path: Path
+    applied: str
+    files: dict[str, tuple[Entry | None, Entry | None]] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls, cfg: Config, applied: str) -> "Journal":
+        """Return what an unfinished pass from ``applied`` left, which may be nothing."""
+        journal = cls(cfg.base / "journal.json", applied)
+        try:
+            saved = json.loads(journal.path.read_text())
+        except FileNotFoundError:
+            return journal
+        if saved["applied"] == applied:
+            journal.files = {rel: (_unpack(was), _unpack(wrote)) for rel, (was, wrote) in saved["files"].items()}
+        return journal
+
+    def add(self, rel: str, was: Entry | None, wrote: Entry | None) -> None:
+        """Record one change. Call it before making the change."""
+        self.files[rel] = (was, wrote)
+        files = {path: [_pack(before), _pack(after)] for path, (before, after) in self.files.items()}
+        _save_json(self.path, {"applied": self.applied, "files": files})
+
+    def clear(self) -> None:
+        """Forget the record."""
+        self.files = {}
+        self.path.unlink(missing_ok=True)
+
+
 def _merge(cfg: Config, base: Entry, new: Entry, local: Entry, rel: str) -> Entry | None:
     """Three-way merge of one file; None if it conflicts or breaks a JSON file."""
     if "120000" in (base.mode, new.mode, local.mode):
@@ -267,7 +315,8 @@ def _merge(cfg: Config, base: Entry, new: Entry, local: Entry, rel: str) -> Entr
             json.loads(merged)
         except ValueError:
             return None
-    return Entry(new.mode, merged)
+    # A mode changed here is kept; otherwise the new one applies.
+    return Entry(local.mode if local.mode != base.mode else new.mode, merged)
 
 
 def _is_placeholder(path: Path) -> bool:
@@ -317,8 +366,11 @@ def adopt_edits(cfg: Config) -> list[str]:
     return notes
 
 
-def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path) -> list[str]:
-    """Bring the live tree from ``old`` to ``new``, keeping local edits. Returns notes."""
+def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path, journal: Journal | None = None) -> list[str]:
+    """Bring the live tree from ``old`` to ``new``, keeping local edits. Returns notes.
+
+    Each change is recorded in ``journal``, if given, before it is made.
+    """
     notes = []
     root = cfg.live / PACKAGE
     # Removals first: a folder may be turning into a file, or a file into a folder.
@@ -339,14 +391,20 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
         if edited and target is not None and base is not None and local is not None:
             merged = _merge(cfg, base, target, local, rel)
             if merged is not None:
-                _write(path, _as_private_as(merged, local))
+                merged = _as_private_as(merged, local)
+                if journal is not None:
+                    journal.add(rel, local, merged)
+                _write(path, merged)
                 notes.append(f"{rel}: merged with your local edits")
                 continue
         if edited and local is not None:
             saved = _save_path(backup, f"live/{rel}")
             _write(saved, local)
             notes.append(f"{rel}: your local edits conflicted; saved in {saved}")
-        if target is None:
+        wrote = None if target is None else _as_private_as(target, local)
+        if journal is not None:
+            journal.add(rel, local, wrote)
+        if wrote is None:
             if local is not None:
                 path.unlink()
             for parent in path.parents:
@@ -360,7 +418,30 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
             saved = _save_path(backup, f"live/{in_way.relative_to(root)}")
             shutil.move(in_way, saved)
             notes.append(f"{in_way.relative_to(root)}: was in the way; moved to {saved}")
-        _write(path, _as_private_as(target, local))
+        _write(path, wrote)
+    return notes
+
+
+def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
+    """Undo what an unfinished pass changed, keeping edits made since. Returns notes.
+
+    Without this, a change reverted upstream before the next pass would look unchanged, and
+    what the unfinished pass wrote would stay as if it were a local edit.
+    """
+    root = cfg.live / PACKAGE
+    was: dict[str, Entry] = {}
+    wrote: dict[str, Entry] = {}
+    for rel, (before, after) in journal.files.items():
+        # Gone although the pass wrote it: you deleted it since, and it stays deleted.
+        if after is not None and (_blocked(root, rel) or _read(root / rel) is None):
+            continue
+        if before is not None:
+            was[rel] = before
+        if after is not None:
+            wrote[rel] = after
+    notes = update_live(cfg, wrote, was, backup)
+    unlink_removed(cfg, wrote.keys() - was.keys())
+    journal.clear()
     return notes
 
 
@@ -486,7 +567,10 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     backup = cfg.backup()
     if checkout is None:  # During install, a file in ~ was never one of our links.
         out.notes += adopt_edits(cfg)
-    out.notes += update_live(cfg, old, new, backup)
+    journal = Journal.load(cfg, applied)
+    undone = set(journal.files)
+    out.notes += roll_back(cfg, journal, backup)
+    out.notes += update_live(cfg, old, new, backup, journal)
     unlink_removed(cfg, old.keys() - new.keys())
     out.notes += link_home(cfg, backup, checkout)
     if checkout is not None:
@@ -495,10 +579,11 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     if own is not None:
         _write(cfg.base / "apply-merged.py", own)
     units = UNITS.removeprefix(f"{PACKAGE}/")
-    if any(rel.startswith(units) and old.get(rel) != new.get(rel) for rel in old.keys() | new.keys()):
+    if any(rel.startswith(units) and (rel in undone or old.get(rel) != new.get(rel)) for rel in old.keys() | new.keys() | undone):
         reload("daemon-reload")
     # Last, so a pass that failed part way is repeated in full.
     _save_json(cfg.base / "state.json", {**state, "applied": out.applied})
+    journal.clear()
     return out
 
 
@@ -598,13 +683,17 @@ def install(
         raise ApplyError(f"{checkout} is not a dotfiles checkout")
     cfg.base.mkdir(parents=True, exist_ok=True)
     cfg.base.chmod(0o700)
+    undone: list[str] = []
     if state_file.exists():
         base, source = str(_load_state(cfg, installing=True)["applied"]), cfg.live
+        # What an install that stopped part way wrote is not an edit of yours.
+        undone = roll_back(cfg, Journal.load(cfg, base), cfg.backup())
     else:
         tip, head, source = fetch(cfg), checkout_head(checkout, cfg.branch), checkout
         if head is None or not is_ancestor(cfg, head, tip):
             raise ApplyError(f"the {cfg.branch} branch of {checkout} is not on GitHub's {cfg.branch}; update it first")
         base = head
+        Journal.load(cfg, base).clear()
         first = last_approved(cfg, base, tip, approve, set())
         if not {SELF.removeprefix(f"{PACKAGE}/"), TIMER.removeprefix(f"{PACKAGE}/")} <= tree(cfg, first.applied).keys():
             raise ApplyError(f"the apply job itself is not on an approved commit yet ({first.why or 'merge its pull request first'})")
@@ -625,6 +714,7 @@ def install(
         shutil.move(staged, cfg.live)
     _save_json(state_file, {"applied": base, "accepted": [], "installed": False})
     out = run_pass(cfg, approve, checkout=checkout, reload=systemctl)
+    out.notes = undone + out.notes
     systemctl("daemon-reload")
     systemctl("enable", "--now", "apply-merged.timer")
     _save_json(state_file, {**_load_state(cfg, installing=True), "installed": True})
