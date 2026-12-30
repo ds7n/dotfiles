@@ -1032,15 +1032,36 @@ class ApplyMerged(unittest.TestCase):
         self.assertEqual(self.run_pass().applied, sha)
         self.assertTrue((self.dir / "outside/sub").is_dir())
 
-    def test_install_removes_a_checkout_link_behind_a_linked_folder_too(self) -> None:
+    def test_install_moves_a_linked_folder_away_when_the_checkout_is_behind_it(self) -> None:
         self.commit({"d/f": "x"})
         base = self.commit({"d/f": None})
         (self.checkout / ".git/refs/heads/main").write_text(base + "\n")
-        (self.dir / "outside").mkdir()
-        (self.dir / "outside/f").symlink_to(self.checkout / "home/d/f")
-        (self.home / "d").symlink_to(self.dir / "outside")
-        self.install()
-        self.assertFalse((self.dir / "outside/f").is_symlink())
+        for text in (str(self.checkout / "home/d/f"), "../checkout/home/d/f"):
+            with self.subTest(text=text):
+                shutil.rmtree(self.dir / "outside", ignore_errors=True)
+                (self.dir / "outside").mkdir()
+                (self.dir / "outside/f").symlink_to(text)
+                (self.home / "d").symlink_to(self.dir / "outside")
+                [note] = self.install().notes
+                self.assertFalse(os.path.lexists(self.home / "d"))
+                saved = Path(note.removeprefix("~/d: moved to "))
+                self.assertEqual(os.readlink(saved), str(self.dir / "outside"))
+                self.assertEqual(os.readlink(self.dir / "outside/f"), text)
+                (self.cfg.base / "state.json").unlink()
+
+    def test_install_leaves_a_linked_folder_that_only_seems_to_lead_to_the_checkout(self) -> None:
+        self.commit({"d/f": "x"})
+        base = self.commit({"d/f": None})
+        (self.checkout / ".git/refs/heads/main").write_text(base + "\n")
+        # Read as text from ~/d, this link names the checkout; followed on disk it does not.
+        (self.dir / "other/sub/d").mkdir(parents=True)
+        (self.dir / "other/checkout/home/d").mkdir(parents=True)
+        (self.dir / "other/checkout/home/d/f").write_text("unrelated\n")
+        (self.dir / "other/sub/d/f").symlink_to("../../checkout/home/d/f")
+        (self.home / "d").symlink_to(self.dir / "other/sub/d")
+        self.assertEqual(self.install().notes, [])
+        self.assertEqual(os.readlink(self.home / "d"), str(self.dir / "other/sub/d"))
+        self.assertEqual((self.home / "d/f").read_text(), "unrelated\n")
 
     def test_retried_install_puts_back_what_was_moved_and_declining_changes_nothing(self) -> None:
         def broken(*_args: str) -> None:

@@ -676,24 +676,36 @@ def unlink_removed(cfg: Config, removed: set[str]) -> None:
             target.unlink()
 
 
-def unlink_checkout(cfg: Config, checkout: Path, applied: str, journal: Journal) -> None:
+def _real_place(path: Path) -> Path:
+    """Return a path with every link in its parents followed, but not one at the path itself."""
+    return Path(os.path.realpath(path.parent)) / path.name
+
+
+def unlink_checkout(cfg: Config, checkout: Path, applied: str, backup: Path, journal: Journal) -> list[str]:
     """Remove links in ~ that still lead into the checkout, for files that are not live.
 
     Such a link would let the checkout, which agents can write, keep deciding what runs. The
-    candidates are every path the package ever had, and what the checkout holds now. Notes go
-    to ``journal``.
+    candidates are every path the package ever had, and what the checkout holds now. One behind
+    a linked folder may not be ours to delete, so that folder's link in ~ is moved to the backup
+    instead, which returns a note. The other notes go to ``journal``.
     """
     past = _git(cfg, "log", "-z", "--no-renames", "--name-only", "--format=", applied, "--", f"{PACKAGE}/").decode().split("\0")
     root = checkout / PACKAGE
     rels = {path.strip("\n").removeprefix(f"{PACKAGE}/") for path in past if path.strip("\n")}
     rels |= set(_walk(root))
     rels |= {str(parent) for rel in rels for parent in PurePosixPath(rel).parents[:-1]}
+    notes = []
     for rel in sorted(rels):
         target = cfg.home / rel
-        # Behind a linked folder too: what counts is that the path in ~ leads to the checkout.
-        if target.is_symlink() and Path(os.path.normpath(target.parent / os.readlink(target))) == root / rel:
-            journal.note(f"~/{rel}: removed its link to the checkout, because it is not a live file")
-            target.unlink()
+        if not target.is_symlink() or _real_place(_real_place(target).parent / os.readlink(target)) != _real_place(root / rel):
+            continue
+        linked = _blocked(cfg.home, rel)
+        if linked is not None:
+            notes.append(_set_aside(cfg, linked, backup, journal))
+            continue
+        journal.note(f"~/{rel}: removed its link to the checkout, because it is not a live file")
+        target.unlink()
+    return notes
 
 
 # --- state ---
@@ -747,7 +759,7 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     unlink_removed(cfg, old.keys() - new.keys())
     notes += link_home(cfg, backup, journal, checkout)
     if checkout is not None:
-        unlink_checkout(cfg, checkout, out.applied, journal)
+        notes += unlink_checkout(cfg, checkout, out.applied, backup, journal)
     out.notes += journal.notes + notes
     own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
     if own is not None:
