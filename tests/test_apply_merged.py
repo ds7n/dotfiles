@@ -1084,6 +1084,36 @@ class ApplyMerged(unittest.TestCase):
                 if not ours:
                     self.assertEqual(os.readlink(notes[0].removeprefix("~/.tmux.conf: moved to ")), text)
 
+    def test_no_detour_keeps_a_path_going_through_the_checkout(self) -> None:
+        for goal in ("checkout/home/alias/f", "checkout/home/other", "hop", "hops/f"):
+            for linked_home in (False, True):
+                with self.subTest(goal=goal, linked_home=linked_home):
+                    self.setUp()
+                    inside = self.checkout / "home"
+                    self.commit({"d/f": "x"})
+                    self.commit({"d/f": None})
+                    self.half_installed()
+                    (inside / "d").mkdir(exist_ok=True)
+                    (inside / "d/f").write_text("agent\n")
+                    (inside / "other").write_text("agent\n")
+                    (inside / "alias").symlink_to("d")
+                    (self.dir / "hop").symlink_to(inside / "d/f")
+                    (self.dir / "hops").symlink_to(inside / "d")
+                    folder = self.dir / "folder" if linked_home else self.home / "d"
+                    folder.mkdir()
+                    (folder / "f").symlink_to(self.dir / goal)
+                    if linked_home:
+                        (self.home / "d").symlink_to(folder)
+                    moved = "d" if linked_home else "d/f"
+                    was = os.readlink(self.home / moved)
+                    [note] = [note for note in self.install().notes if note.startswith("~/d")]
+                    self.assertFalse(os.path.lexists(self.home / "d/f"))
+                    if goal == "hops/f" and not linked_home:  # Exactly its own file there.
+                        self.assertEqual(note, "~/d/f: removed its link to the checkout, because it is not a live file")
+                    else:
+                        self.assertEqual(os.readlink(note.removeprefix(f"~/{moved}: moved to ")), was)
+                    self.assertEqual((folder / "f").is_symlink(), linked_home)
+
     def test_path_inside(self) -> None:
         root, out = self.dir / "c/home", self.dir / "o"
         for folder in (root / "real", out, self.dir / "h/sub"):
@@ -1113,6 +1143,7 @@ class ApplyMerged(unittest.TestCase):
                 link.unlink(missing_ok=True)
                 link.symlink_to(text)
                 self.assertEqual(am._path_inside(link, root), expected)
+                self.assertEqual(am._path_inside(link, root, to_end=True), "f" if text == str(out / "last") else expected)
 
     def test_install_leaves_a_linked_folder_that_only_seems_to_lead_to_the_checkout(self) -> None:
         self.commit({"d/f": "x"})

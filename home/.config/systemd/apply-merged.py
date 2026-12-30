@@ -633,12 +633,12 @@ def _set_aside(cfg: Config, path: Path, backup: Path, journal: Journal | None = 
     return f"~/{path.relative_to(cfg.home)}: moved to {saved}"
 
 
-def _path_inside(link: Path, root: Path) -> str | None:
+def _path_inside(link: Path, root: Path, *, to_end: bool = False) -> str | None:
     """Return the path below ``root`` that a link names, or None if it does not lead there.
 
     The way to ``root`` is followed on disk. From there on it is only text: a link inside
     ``root`` can neither hide that the way goes through it nor make another place count as it.
-    Nor is a link followed that the way ends at.
+    A link that the way ends at is followed only with ``to_end``.
     """
     root = Path(os.path.realpath(root.parent)) / root.name
     here = Path(os.path.realpath(link.parent))
@@ -649,7 +649,7 @@ def _path_inside(link: Path, root: Path) -> str | None:
         here = here.parent if part == ".." else here / part  # An absolute part replaces it.
         if here == root:
             return os.path.normpath(Path(*reversed(todo)))
-        if todo and here.is_symlink():
+        if (todo or to_end) and here.is_symlink():
             followed += 1
             if followed > 40:  # What Linux allows; it is a loop.
                 return None
@@ -702,12 +702,13 @@ def unlink_removed(cfg: Config, removed: set[str]) -> None:
 
 
 def unlink_checkout(cfg: Config, checkout: Path, applied: str, backup: Path, journal: Journal) -> list[str]:
-    """Remove links in ~ that still lead into the checkout, for files that are not live.
+    """Remove links in ~ that still go through the checkout, for files that are not live.
 
     Such a link would let the checkout, which agents can write, keep deciding what runs. The
-    candidates are every path the package ever had, and what the checkout holds now. One behind
-    a linked folder may not be ours to delete, so that folder's link in ~ is moved to the backup
-    instead, which returns a note. The other notes go to ``journal``.
+    candidates are every path the package ever had, and what the checkout holds now. Only a
+    link straight to its own file in the checkout is deleted, with a note in ``journal``. Any
+    other may be yours, so it is moved to the backup, or the linked folder it is behind is,
+    which returns a note.
     """
     past = _git(cfg, "log", "-z", "--no-renames", "--name-only", "--format=", applied, "--", f"{PACKAGE}/").decode().split("\0")
     root = checkout / PACKAGE
@@ -717,11 +718,13 @@ def unlink_checkout(cfg: Config, checkout: Path, applied: str, backup: Path, jou
     notes = []
     for rel in sorted(rels):
         target = cfg.home / rel
-        if not target.is_symlink() or _path_inside(target, root) != rel:
+        if not target.is_symlink() or os.readlink(target) == str(cfg.live / PACKAGE / rel):
+            continue
+        if _path_inside(target, root, to_end=True) is None:
             continue
         linked = _blocked(cfg.home, rel)
-        if linked is not None:
-            notes.append(_set_aside(cfg, linked, backup, journal))
+        if linked is not None or _path_inside(target, root) != rel:
+            notes.append(_set_aside(cfg, linked or target, backup, journal))
             continue
         journal.note(f"~/{rel}: removed its link to the checkout, because it is not a live file")
         target.unlink()
