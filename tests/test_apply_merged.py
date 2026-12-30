@@ -5,6 +5,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -930,6 +931,74 @@ class ApplyMerged(unittest.TestCase):
         [note] = self.run_pass().notes
         self.assertIn("~/d/f: something else is there now", note)
         self.assertEqual(list((self.dir / "outside").rglob("*")), [self.dir / "outside/f", self.dir / "outside/f/empty"])
+
+    def redirect(self, folder: Path) -> tuple[Path, dict[str, bytes]]:
+        """Replace ``folder`` with a link to unrelated files that have the live files' names."""
+        outside = self.dir / "outside"
+        package = outside / self.live.relative_to(folder)
+        (package / "d").mkdir(parents=True)
+        for rel in ("newrc", ".tmux.conf", "d/own"):
+            (package / rel).write_text("unrelated\n")
+        folder.rename(self.dir / "real")
+        folder.symlink_to(outside)
+        return outside, self.contents(outside)
+
+    def contents(self, folder: Path) -> dict[str, bytes]:
+        return {str(path): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+    def live_folders(self) -> list[Path]:
+        return [self.live, self.cfg.live, self.home / ".local/share", self.home / ".local"]
+
+    def test_nothing_is_changed_through_a_link_in_place_of_the_live_tree(self) -> None:
+        for number in range(4):
+            for unfinished in (True, False):
+                with self.subTest(number=number, unfinished=unfinished):
+                    self.setUp()
+                    self.install()
+                    (self.live / "d").write_text("mine\n")
+                    if unfinished:
+                        self.failed_pass({"newrc": "new\n", ".tmux.conf": "x\n", "d/f": "n\n"})
+                        self.revert()
+                    else:
+                        self.commit({"newrc": "new\n", ".tmux.conf": "x\n"})
+                    folder = self.live_folders()[number]
+                    outside, before = self.redirect(folder)
+                    with self.assertRaisesRegex(am.ApplyError, f"^{re.escape(str(folder))} is not a real folder, so nothing was changed"):
+                        self.run_pass()
+                    self.assertEqual(self.contents(outside), before)
+                    # Nothing was forgotten: with the real folder back, the pass does its work.
+                    folder.unlink()
+                    (self.dir / "real").rename(folder)
+                    self.run_pass()
+                    self.assertEqual((self.live / "newrc").exists(), not unfinished)
+                    self.assertEqual((self.live / "d").read_text(), "mine\n")
+
+    def test_retried_install_does_not_go_through_a_link_in_place_of_the_live_tree(self) -> None:
+        for number in range(4):
+            with self.subTest(number=number):
+                self.setUp()
+                self.half_installed()
+                folder = self.live_folders()[number]
+                outside, before = self.redirect(folder)
+                with self.assertRaisesRegex(am.ApplyError, f"^{re.escape(str(folder))} is not a real folder, so nothing was changed"):
+                    self.install()
+                self.assertEqual(self.contents(outside), before)
+
+    def test_first_install_refuses_a_linked_parent_but_moves_a_linked_live_folder_away(self) -> None:
+        for number, refused in ((2, True), (1, False)):
+            with self.subTest(refused=refused):
+                self.setUp()
+                self.live.mkdir(parents=True)
+                folder = self.live_folders()[number]
+                outside, before = self.redirect(folder)
+                if refused:
+                    with self.assertRaisesRegex(am.ApplyError, f"^{re.escape(str(folder))} is not a real folder"):
+                        self.install()
+                else:
+                    self.install()
+                    self.assertFalse(self.cfg.live.is_symlink())
+                    self.assertEqual((self.live / ".tmux.conf").read_text(), "one\ntwo\nthree\nfour\nfive\n")
+                self.assertEqual(self.contents(outside), before)
 
     def test_no_link_is_removed_through_a_planted_link(self) -> None:
         for undone in (False, True):

@@ -395,6 +395,22 @@ def _blocked(root: Path, rel: str) -> Path | None:
     return None
 
 
+def _check_live(cfg: Config, *, replacing: bool = False) -> None:
+    """Refuse a live tree that is not where it should be, before anything is read or changed.
+
+    A link in place of its folder, or of one above it, would aim every write and delete at
+    whatever it leads to. The checks made per file only look below the package folder.
+
+    Args:
+        cfg: Paths.
+        replacing: The live folder itself is about to be moved away, so only those above count.
+    """
+    inside = cfg.live if replacing else cfg.live / PACKAGE / "any"
+    blocked = _blocked(cfg.home, str(inside.relative_to(cfg.home)))
+    if blocked is not None:
+        raise ApplyError(f"{blocked} is not a real folder, so nothing was changed; put the real folder back")
+
+
 def _save_path(backup: Path, rel: Path | str) -> Path:
     """Return a free path for ``rel`` in a backup, never one behind a link saved earlier."""
     root, number = backup, 1
@@ -718,6 +734,7 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
         reload: Called with ``daemon-reload`` when unit files changed.
     """
     state = _load_state(cfg, installing=checkout is not None)
+    _check_live(cfg)
     applied = state["applied"]
     out = last_approved(cfg, applied, fetch(cfg), approve, set(state.get("accepted", [])))
     old, new = tree(cfg, applied), tree(cfg, out.applied)
@@ -854,6 +871,8 @@ def install(
         raise ApplyError(f"already installed in {cfg.base}")
     if not (checkout / PACKAGE).is_dir():
         raise ApplyError(f"{checkout} is not a dotfiles checkout")
+    # A first install moves away whatever is there; a retry carries on from it.
+    _check_live(cfg, replacing=not state_file.exists())
     cfg.base.mkdir(parents=True, exist_ok=True)
     cfg.base.chmod(0o700)
     removed: set[str] = set()
