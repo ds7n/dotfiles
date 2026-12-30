@@ -1216,6 +1216,14 @@ class ApplyMerged(unittest.TestCase):
         self.assertEqual((self.live / ".tmux.conf").read_text(), "mine\n")
         self.assertTrue((self.home / ".tmux.conf").is_symlink())
 
+    def test_an_edit_alone_is_never_postponed(self) -> None:
+        self.install()
+        self.busy = lambda: True
+        self.replace(".tmux.conf", "mine\n")
+        out = self.run_pass()
+        self.assertEqual((out.notes, self.slept), ([".tmux.conf: took in a change made in ~"], am.GAP_WAIT))
+        self.assertEqual(((self.live / ".tmux.conf").read_text(), "postponed" in self.state()), ("mine\n", False))
+
     def test_an_edit_made_while_waiting_is_kept(self) -> None:
         self.install()
         looks = [True, False, False]
@@ -1311,6 +1319,28 @@ class ApplyMerged(unittest.TestCase):
         self.busy = lambda: False
         self.run_pass()
         self.assertEqual((self.read(".tmux.conf"), self.saved()), ("new\n", {".tmux.conf": "mine\n"}))
+
+    def test_an_edit_during_the_fetch_causes_no_switch_without_a_gap(self) -> None:
+        for how in ("same as the update", "saved twice"):
+            with self.subTest(how):
+                self.setUp()
+                self.install()
+                live = self.live_now()
+                if how == "same as the update":
+                    self.commit({".tmux.conf": "new\n"})
+                fetch = am.fetch
+
+                def edit_and_fetch(cfg: Any, how: str = how, fetch: Any = fetch) -> str:
+                    (self.live / ".tmux.conf").write_text("new\n")
+                    if how == "saved twice":
+                        self.replace(".tmux.conf", "new\n")
+                    return str(fetch(cfg))
+
+                self.busy = lambda: True
+                with mock.patch.object(am, "fetch", edit_and_fetch):
+                    out = self.run_pass()
+                self.assertEqual((out.applied, self.live_now(), self.slept), (self.git("rev-parse", "HEAD"), live, 0))
+                self.assertEqual((self.read(".tmux.conf"), self.saved()), ("new\n", {}))
 
     def test_nothing_is_moved_or_saved_before_the_wait(self) -> None:
         self.install()

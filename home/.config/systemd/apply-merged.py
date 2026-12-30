@@ -893,12 +893,14 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bo
     new = old if work.version and out.applied == work.applied else tree(cfg, out.applied)
     postponed = None
     trial = _Pass(cfg, _load_state(cfg, installing=installing), dry=True)
-    if not installing and trial.needs_switch(trial.gather(old, new)[0].files):
-        if new == old:  # Only local edits, which have to work soon whatever is running.
-            _wait_for_gap(GAP_WAIT)
-        elif not work.is_time():
-            postponed, out.applied, new = out.applied, work.applied, old
-        work = _Pass(cfg, _load_state(cfg))  # The user may have edited something in the meantime.
+    if not installing:
+        if trial.needs_switch(trial.gather(old, new)[0].files):
+            if new == old:  # Only local edits, which have to work soon whatever is running.
+                _wait_for_gap(GAP_WAIT)
+            elif not work.is_time():
+                postponed, out.applied, new = out.applied, work.applied, old
+        # The user may have edited something since: while this waited, or before that while it fetched.
+        work = _Pass(cfg, _load_state(cfg))
     if postponed:
         work.notes.append(f"{postponed[:12]}: goes live once no sandboxed command is running, or after about {MAX_POSTPONED // 60} minutes")
     else:
