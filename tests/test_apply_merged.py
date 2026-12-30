@@ -670,6 +670,61 @@ class ApplyMerged(unittest.TestCase):
         self.assertIn("No local edits.", self.shown[1])
         self.assertEqual((self.home / ".tmux.conf").read_text(), self.TEXT)
 
+    def half_installed(self) -> None:
+        """An install wrote a change and stopped at the reload; then the change was reverted."""
+
+        def broken(*_args: str) -> None:
+            raise am.ApplyError("daemon-reload failed")
+
+        self.commit({".tmux.conf": "bad\n", "new.sh": "x\n", self.UNIT: "[Timer]\nOnBootSec=1\n"})
+        with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+            am.install(self.cfg, self.checkout, self.approve, broken, self.confirm)
+        self.revert()
+
+    def test_declining_a_retried_install_changes_nothing(self) -> None:
+        self.half_installed()
+        paths = [self.live / ".tmux.conf", self.live / "new.sh", self.live / self.UNIT, self.cfg.base / "journal.json"]
+        before = [path.read_bytes() for path in paths]
+        self.answer = False
+        with self.assertRaisesRegex(am.ApplyError, "not confirmed, so nothing was changed"):
+            self.install()
+        self.assertEqual([path.read_bytes() for path in paths], before)
+        self.assertEqual((self.home / ".tmux.conf").read_text(), "bad\n")
+        self.assertEqual((self.home / "new.sh").read_text(), "x\n")
+
+        self.answer = True
+        self.install()
+        self.assertIn("No local edits.", self.shown[-1])
+        self.assertEqual((self.home / ".tmux.conf").read_text(), self.TEXT)
+        self.assertFalse((self.home / "new.sh").is_symlink())
+        self.assertFalse((self.cfg.base / "journal.json").exists())
+
+    def test_retried_install_keeps_an_edit_made_after_it_stopped(self) -> None:
+        self.half_installed()
+        (self.live / ".claude/CLAUDE.md").write_text("mine\n")
+        self.install()
+        self.assertIn("+mine\n", self.shown[-1])
+        self.assertNotIn("bad", self.shown[-1])
+        self.assertEqual((self.home / ".claude/CLAUDE.md").read_text(), "mine\n")
+
+    def test_reload_that_fails_after_an_undo_is_retried(self) -> None:
+        def broken(*_args: str) -> None:
+            raise am.ApplyError("daemon-reload failed")
+
+        self.install()
+        self.commit({self.UNIT: "[Timer]\nOnBootSec=1\n"})
+        for _ in range(2):  # The pass that applies it, then the one that undoes it.
+            with self.assertRaisesRegex(am.ApplyError, "daemon-reload failed"):
+                am.run_pass(self.cfg, self.approve, reload=broken)
+            self.revert() if (self.up / "home" / self.UNIT).read_text() != "[Timer]\n" else None
+        self.calls.clear()
+        self.run_pass()
+        self.assertEqual(self.calls, [("daemon-reload",)])
+        self.assertEqual((self.live / self.UNIT).read_text(), "[Timer]\n")
+        self.calls.clear()
+        self.run_pass()
+        self.assertEqual(self.calls, [])
+
     # Links
     def test_folder_becomes_a_file_and_back(self) -> None:
         self.install()

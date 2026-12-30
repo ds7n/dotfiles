@@ -258,6 +258,11 @@ def _unpack(saved: list[Any] | None) -> Entry | None:
     return None if saved is None else Entry(saved[0], base64.b64decode(saved[1]), saved[2])
 
 
+def _is_unit(rel: str) -> bool:
+    """Whether a path in the package is something systemd reads."""
+    return rel.startswith(UNITS.removeprefix(f"{PACKAGE}/"))
+
+
 @dataclass
 class Journal:
     """What a pass changed in the live tree, kept until that pass is recorded.
@@ -266,11 +271,13 @@ class Journal:
         path: The file it is kept in.
         applied: The commit the pass started from. A record from another one is stale.
         files: What each path held before the pass, and what the pass wrote there.
+        reload: Unit files were undone, and systemd has not been told yet.
     """
 
     path: Path
     applied: str
     files: dict[str, tuple[Entry | None, Entry | None]] = field(default_factory=dict)
+    reload: bool = False
 
     @classmethod
     def load(cls, cfg: Config, applied: str) -> "Journal":
@@ -281,18 +288,28 @@ class Journal:
         except FileNotFoundError:
             return journal
         if saved["applied"] == applied:
+            journal.reload = saved["reload"]
             journal.files = {rel: (_unpack(was), _unpack(wrote)) for rel, (was, wrote) in saved["files"].items()}
         return journal
 
     def add(self, rel: str, was: Entry | None, wrote: Entry | None) -> None:
         """Record one change. Call it before making the change."""
         self.files[rel] = (was, wrote)
+        self._save()
+
+    def rolled_back(self) -> None:
+        """Forget the changes, which are undone, but not that systemd must reload."""
+        self.reload = self.reload or any(_is_unit(rel) for rel in self.files)
+        self.files = {}
+        self._save()
+
+    def _save(self) -> None:
         files = {path: [_pack(before), _pack(after)] for path, (before, after) in self.files.items()}
-        _save_json(self.path, {"applied": self.applied, "files": files})
+        _save_json(self.path, {"applied": self.applied, "reload": self.reload, "files": files})
 
     def clear(self) -> None:
         """Forget the record."""
-        self.files = {}
+        self.files, self.reload = {}, False
         self.path.unlink(missing_ok=True)
 
 
@@ -366,13 +383,14 @@ def adopt_edits(cfg: Config) -> list[str]:
     return notes
 
 
-def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path, journal: Journal | None = None) -> list[str]:
+def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path, journal: Journal | None = None, live: Path | None = None) -> list[str]:
     """Bring the live tree from ``old`` to ``new``, keeping local edits. Returns notes.
 
-    Each change is recorded in ``journal``, if given, before it is made.
+    Each change is recorded in ``journal``, if given, before it is made. ``live`` is another
+    copy of the live tree to work on.
     """
     notes = []
-    root = cfg.live / PACKAGE
+    root = (live or cfg.live) / PACKAGE
     # Removals first: a folder may be turning into a file, or a file into a folder.
     for rel in sorted(old.keys() | new.keys(), key=lambda rel: (rel in new, rel)):
         path = root / rel
@@ -422,13 +440,13 @@ def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backu
     return notes
 
 
-def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
-    """Undo what an unfinished pass changed, keeping edits made since. Returns notes.
+def undo(cfg: Config, journal: Journal, backup: Path, live: Path) -> tuple[list[str], set[str]]:
+    """Undo in ``live`` what an unfinished pass changed, keeping edits made since.
 
-    Without this, a change reverted upstream before the next pass would look unchanged, and
-    what the unfinished pass wrote would stay as if it were a local edit.
+    Returns:
+        Notes, and the files that left the tree.
     """
-    root = cfg.live / PACKAGE
+    root = live / PACKAGE
     was: dict[str, Entry] = {}
     wrote: dict[str, Entry] = {}
     for rel, (before, after) in journal.files.items():
@@ -439,9 +457,20 @@ def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
             was[rel] = before
         if after is not None:
             wrote[rel] = after
-    notes = update_live(cfg, wrote, was, backup)
-    unlink_removed(cfg, wrote.keys() - was.keys())
-    journal.clear()
+    return update_live(cfg, wrote, was, backup, live=live), wrote.keys() - was.keys()
+
+
+def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
+    """Undo an unfinished pass in the live tree. Returns notes.
+
+    Without this, a change reverted upstream before the next pass would look unchanged, and
+    what the unfinished pass wrote would stay as if it were a local edit.
+    """
+    if not journal.files:
+        return []
+    notes, removed = undo(cfg, journal, backup, cfg.live)
+    unlink_removed(cfg, removed)
+    journal.rolled_back()
     return notes
 
 
@@ -568,7 +597,6 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     if checkout is None:  # During install, a file in ~ was never one of our links.
         out.notes += adopt_edits(cfg)
     journal = Journal.load(cfg, applied)
-    undone = set(journal.files)
     out.notes += roll_back(cfg, journal, backup)
     out.notes += update_live(cfg, old, new, backup, journal)
     unlink_removed(cfg, old.keys() - new.keys())
@@ -578,8 +606,7 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path
     own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
     if own is not None:
         _write(cfg.base / "apply-merged.py", own)
-    units = UNITS.removeprefix(f"{PACKAGE}/")
-    if any(rel.startswith(units) and (rel in undone or old.get(rel) != new.get(rel)) for rel in old.keys() | new.keys() | undone):
+    if journal.reload or any(_is_unit(rel) and old.get(rel) != new.get(rel) for rel in old.keys() | new.keys()):
         reload("daemon-reload")
     # Last, so a pass that failed part way is repeated in full.
     _save_json(cfg.base / "state.json", {**state, "applied": out.applied})
@@ -633,6 +660,13 @@ def _package_files(root: Path) -> dict[str, Entry]:
     return files
 
 
+def _write_package(tree_root: Path, files: dict[str, Entry]) -> None:
+    """Write a package folder holding exactly these files."""
+    (tree_root / PACKAGE).mkdir(parents=True)
+    for rel, entry in files.items():
+        _write(tree_root / PACKAGE / rel, entry)
+
+
 def _printable(text: str) -> str:
     """Escape control and invisible characters, so a file cannot disguise what it holds."""
     return "".join(c if c in "\n\t" or unicodedata.category(c)[0] != "C" else c.encode("unicode_escape").decode() for c in text)
@@ -674,7 +708,8 @@ def install(
     An agent can write the checkout, so its commit and its local edits go live only once
     ``confirm`` has been shown them. The live tree is then replaced by exactly what was shown;
     one that was already there is moved to the backup folder. An install that failed part way
-    can be run again: it carries on from the live tree, and shows and asks again.
+    can be run again: it carries on from the live tree without the changes of the unfinished
+    pass, and shows and asks again before it touches anything.
     """
     state_file = cfg.base / "state.json"
     if state_file.exists() and _load_state(cfg, installing=True).get("installed"):
@@ -684,10 +719,11 @@ def install(
     cfg.base.mkdir(parents=True, exist_ok=True)
     cfg.base.chmod(0o700)
     undone: list[str] = []
+    removed: set[str] = set()
+    journal: Journal | None = None
     if state_file.exists():
         base, source = str(_load_state(cfg, installing=True)["applied"]), cfg.live
-        # What an install that stopped part way wrote is not an edit of yours.
-        undone = roll_back(cfg, Journal.load(cfg, base), cfg.backup())
+        journal = Journal.load(cfg, base)
     else:
         tip, head, source = fetch(cfg), checkout_head(checkout, cfg.branch), checkout
         if head is None or not is_ancestor(cfg, head, tip):
@@ -698,6 +734,13 @@ def install(
         if not {SELF.removeprefix(f"{PACKAGE}/"), TIMER.removeprefix(f"{PACKAGE}/")} <= tree(cfg, first.applied).keys():
             raise ApplyError(f"the apply job itself is not on an approved commit yet ({first.why or 'merge its pull request first'})")
     local = _package_files(source / PACKAGE)
+    if journal is not None and journal.files:
+        # What an install that stopped part way wrote is not an edit of yours. Undone in a
+        # copy: until you confirm, nothing live may change.
+        with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
+            _write_package(Path(folder), local)
+            undone, removed = undo(cfg, journal, cfg.backup(), Path(folder))
+            local = _package_files(Path(folder, PACKAGE))
     subject = _printable(_git(cfg, "log", "-1", "--format=%s", base).decode(errors="replace").strip())
     edits = describe_edits(tree(cfg, base), local) or "\nNo local edits.\n"
     if not confirm(f"{edits}\nStarting point: {base[:12]} ({subject}), with the local edits above."):
@@ -705,13 +748,14 @@ def install(
     # Built where agents cannot write, so nothing can be slipped in before it goes live.
     with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
         staged = Path(folder, "live")
-        (staged / PACKAGE).mkdir(parents=True)
-        for rel, entry in local.items():
-            _write(staged / PACKAGE / rel, entry)
+        _write_package(staged, local)
         if cfg.live.is_symlink() or cfg.live.exists():
             _set_aside(cfg, cfg.live, cfg.backup())
         cfg.live.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(staged, cfg.live)
+    if journal is not None:
+        unlink_removed(cfg, removed)
+        journal.clear()  # This install reloads systemd whatever changed.
     _save_json(state_file, {"applied": base, "accepted": [], "installed": False})
     out = run_pass(cfg, approve, checkout=checkout, reload=systemctl)
     out.notes = undone + out.notes

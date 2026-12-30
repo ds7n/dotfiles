@@ -32,6 +32,7 @@ Language-specific rules. Assumes the principles in the global CLAUDE.md.
 - Negative tests assert the SPECIFIC `Err` variant (match on it), never bare `is_err()`.
 - Banned: asserting a literal truth; tests that only check `is_ok`/`is_err` without inspecting the value/variant.
 - No surviving mutants for critical-tier code where mutation tooling exists.
+- `cargo mutants`: commit first, never `--in-place` (an interrupted run leaves a mutant in your source), and cap memory, since a mutant can loop and allocate forever and this server has no swap: `(ulimit -v 4000000; CARGO_BUILD_JOBS=1 cargo mutants -j 2 --timeout 30 --in-diff <diff>)`. Keep the cap in that subshell: `git commit` runs a secret scan that needs more. After an interrupted run, `grep -rn "changed by cargo-mutants" src`.
 
 ## Idioms
 - Iterators over manual index loops; `map`/`filter`/`collect` over mutation where clear.
