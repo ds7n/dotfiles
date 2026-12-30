@@ -784,6 +784,17 @@ class ApplyMerged(unittest.TestCase):
         self.run_pass()
         self.assertEqual((self.read(".claude/themes"), self.saved()), ("now a file\n", {".claude/themes/new.json": "just now"}))
 
+    def test_unreadable_old_version_does_not_stop_updates(self) -> None:
+        self.install()
+        old = self.live.resolve()
+        self.commit({".vimrc": "v\n"})
+        self.run_pass()
+        (old / ".claude").chmod(0)
+        self.addCleanup(lambda: (old / ".claude").chmod(0o755))
+        self.commit({".vimrc": "w\n"})
+        self.assertIn(f"versions/{old.name}: not looked at: ", self.run_pass().notes[0])
+        self.assertEqual((self.read(".vimrc"), self.read(".claude/CLAUDE.md")), ("w\n", "rules\n"))
+
     # Links
     def test_pipe_in_the_way_is_renamed(self) -> None:
         self.install()

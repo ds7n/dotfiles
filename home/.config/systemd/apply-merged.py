@@ -594,7 +594,11 @@ class _Pass:
             left, folder = info.get("left"), self.cfg.versions / version
             if version == self.version or left is None or not folder.is_dir():
                 continue
-            now, taken = _files(folder), info.get("taken", False)
+            try:
+                now, taken = _files(folder), info.get("taken", False)
+            except OSError as error:  # It is not the live one, so it must not stop updates.
+                self.notes.append(f"versions/{version}: not looked at: {error}")
+                continue
             if taken:
                 ours = {rel: Entry("120000", os.fsencode(self.cfg.root / rel)) for rel in left}
                 now = {rel: entry for rel, entry in now.items() if rel in left and entry != ours[rel] and not entry.is_placeholder}
