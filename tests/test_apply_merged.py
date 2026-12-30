@@ -629,6 +629,40 @@ class ApplyMerged(unittest.TestCase):
         kept = "".join([self.read(".tmux.conf"), *(p.read_text() for p in backup.rglob("*") if p.is_file())])
         self.assertEqual(("through\n" in kept, "over\n" in kept), (True, True))
 
+    def test_edit_saved_over_the_link_right_after_an_update_is_live(self) -> None:
+        self.install()
+        self.commit({".tmux.conf": "merged\n"})
+        self.run_pass()
+        self.replace(".tmux.conf", "merged\nand edited\n")
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), self.saved()), ("merged\nand edited\n", {}))
+
+    def test_deletion_during_a_switch_survives_a_stopped_pass(self) -> None:
+        self.install()
+        self.commit({".other": "x\n"})
+        self.during_switch((self.live / ".tmux.conf").unlink)
+        with mock.patch.object(am, "_flush", side_effect=RuntimeError("stopped")), self.assertRaisesRegex(RuntimeError, "stopped"):
+            self.run_pass()
+        self.run_pass()
+        self.assertFalse(os.path.lexists(self.home / ".tmux.conf"))
+
+    def test_save_over_the_link_while_a_merge_removes_the_file_is_kept_aside(self) -> None:
+        self.install()
+        self.commit({".tmux.conf": None})
+        self.during_switch(lambda: self.replace(".tmux.conf", "editor\n"))
+        self.run_pass()
+        self.assertFalse(os.path.lexists(self.home / ".tmux.conf"))
+        self.assertEqual(self.read(".tmux.conf.before-dotfiles"), "editor\n")
+
+    def test_files_moved_out_of_home_do_not_push_out_versions(self) -> None:
+        self.install()
+        with mock.patch.object(am, "KEEP_VERSIONS", 4):
+            for number in range(6):
+                self.replace(".tmux.conf", f"{number}\n")
+                self.run_pass()
+        names = [p.name for p in self.cfg.versions.iterdir()]
+        self.assertEqual((sum("taken" in name for name in names), sum("taken" not in name for name in names)), (4, 4))
+
     def test_versions_folder_that_is_a_link_is_refused(self) -> None:
         other = self.dir / "other"
         (other / ".new").mkdir(parents=True)

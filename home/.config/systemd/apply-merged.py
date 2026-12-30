@@ -568,14 +568,16 @@ class _Pass:
         left: dict[str, str | None] = {}
         merged = self.state["versions"].get(self.version, {}).get("merged", [])
         before = self.state["versions"].get(self._replaced(), {}).get("left", {})
+        switched = self.cfg.root.lstat().st_mtime_ns if self.version else 0
         for rel, mine in self.local.items():
             if rel not in self.state["links"]:
                 continue
             try:
                 with _parent(self.cfg.home, rel) as (folder, name):
                     if _kind(name, folder) == stat.S_IFREG and _read(name, folder):
-                        # If the last pass merged a change to it, the edit may be from just before that.
-                        left[rel] = (rel in merged and before.get(rel)) or mine.mark
+                        # Saved before the last switch, it is an edit of the version from before.
+                        early = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mtime_ns < switched
+                        left[rel] = (early and rel in merged and before.get(rel)) or mine.mark
             except (BlockedError, FileNotFoundError):
                 continue
             except OSError as error:
@@ -654,7 +656,8 @@ class _Pass:
         now = {rel: entry.mark for rel, entry in self.local.items()}
         versions[name] = {"sha": sha, "replaces": self.version, "merged": merged, "took": took}
         if self.version:
-            versions[self.version] = {"sha": self.applied, "left": now}
+            # What it replaced stays on record: if this switch is never reached, it is looked at again.
+            versions[self.version] = {**versions.get(self.version, {}), "sha": self.applied, "left": now}
         self.save()
         build.rename(cfg.versions / name)
         _flush(cfg.live, cfg.base)  # After a power cut the switch must not be there without the files.
@@ -680,6 +683,13 @@ class _Pass:
         stale = (linked | set(self.state.get("linking", []))) - wanted
         self.state["linking"] = sorted(stale | wanted)
         self.save()
+        for rel in stale & linked:
+            try:
+                with _parent(self.cfg.home, rel) as (folder, name):
+                    if _kind(name, folder) == stat.S_IFREG:  # Saved over the link just as a merge removed the file.
+                        self._set_aside(rel, folder, name)
+            except (BlockedError, OSError):
+                continue
         gone = {rel for rel in stale if self._is_linked(rel) is not False}  # The unsure ones wait for a later pass.
         ours = [rel for rel in sorted(gone) if self._is_linked(rel)]
         if ours:
@@ -758,9 +768,11 @@ class _Pass:
         _write(self.cfg, "apply-merged.py", own)
 
     def prune(self) -> None:
-        """Delete the oldest versions. The folder from before there were versions stays."""
+        """Delete the oldest versions, and the oldest folders with what was moved out of ~."""
         names = sorted(name for name in self.state["versions"] if name not in (self.version, BEFORE))
-        gone = names[: -(KEEP_VERSIONS - 1)]
+        taken = [name for name in names if self.state["versions"][name].get("taken")]
+        whole = [name for name in names if name not in taken]
+        gone = [*whole[: -(KEEP_VERSIONS - 1)], *taken[:-KEEP_VERSIONS]]
         known = self.state["versions"].items()
         self.state["versions"] = {name: info for name, info in known if name not in gone and (self.cfg.versions / name).is_dir()}
         self.save()  # First, or half a deleted version would look like the user's work.
