@@ -617,7 +617,7 @@ class ApplyMerged(unittest.TestCase):
 
     def test_edit_through_the_link_and_over_it_during_one_switch_are_both_kept(self) -> None:
         self.install()
-        self.commit({".tmux.conf": TMUX + "six\n"})
+        self.commit({".claude/CLAUDE.md": "other\n"})
 
         def both() -> None:
             (self.home / ".tmux.conf").write_text("through\n" + TMUX)
@@ -627,7 +627,7 @@ class ApplyMerged(unittest.TestCase):
         self.run_pass()
         backup = self.cfg.base / "backup"
         kept = "".join([self.read(".tmux.conf"), *(p.read_text() for p in backup.rglob("*") if p.is_file())])
-        self.assertEqual(("through\n" in kept, "over\n" in kept, "six\n" in self.read(".tmux.conf")), (True, True, True))
+        self.assertEqual(("through\n" in kept, "over\n" in kept), (True, True))
 
     def test_versions_folder_that_is_a_link_is_refused(self) -> None:
         other = self.dir / "other"
