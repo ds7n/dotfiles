@@ -524,7 +524,7 @@ class ApplyMerged(unittest.TestCase):
         self.install()
         self.replace(".tmux.conf", "ONE\ntwo\nthree\nfour\nfive\n")
         self.commit({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
-        self.assertEqual(self.run_pass().notes, [".tmux.conf: kept your edit and restored its link", ".tmux.conf: merged with your local edits"])
+        self.assertEqual(self.run_pass().notes, [".tmux.conf: took in a change made in ~", ".tmux.conf: merged with your local edits"])
         self.assertEqual(os.readlink(self.home / ".tmux.conf"), str(self.live / ".tmux.conf"))
         self.assertEqual(self.read(".tmux.conf"), "ONE\ntwo\nthree\nfour\nFIVE\n")
 
@@ -541,29 +541,103 @@ class ApplyMerged(unittest.TestCase):
         with (self.home / ".tmux.conf").open("a") as writer:
             self.run_pass()
             writer.write("second\n")
-        self.assertEqual((self.read(".tmux.conf"), (self.home / ".tmux.conf").is_symlink()), ("first\nsecond\n", True))
+            writer.flush()
+            self.run_pass()
+            self.assertEqual(self.read(".tmux.conf"), "first\nsecond\n")
+            self.replace(".tmux.conf", "another program\n")
+            self.run_pass()
+            writer.write("third\n")
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), (self.home / ".tmux.conf").is_symlink()), ("another program\n", True))
+        self.assertIn("first\nsecond\nthird\n", self.saved().values())
 
     def test_file_saved_where_a_link_is_about_to_go_is_never_replaced(self) -> None:
         self.install()
+        self.commit({".newrc": "managed\n"})
         real = os.symlink
-        for rel, before in ((".newrc", None), (".tmux.conf", "first save\n")):
-            with self.subTest(rel):
-                if before:
-                    self.replace(rel, before)
-                self.commit({".newrc": "managed\n"}) if not before else None
 
-                def late(source: Any, name: Any, *args: Any, target: str = rel, **kwargs: Any) -> None:
-                    if name == target:
-                        self.replace(target, "just now\n")
-                    real(source, name, *args, **kwargs)
+        def late(source: Any, name: Any, *args: Any, **kwargs: Any) -> None:
+            if name == ".newrc":
+                self.replace(".newrc", "just now\n")
+            real(source, name, *args, **kwargs)
 
-                with mock.patch.object(am.os, "symlink", side_effect=late):
-                    self.run_pass()
-                self.assertEqual((self.read(rel), (self.home / rel).is_symlink()), ("just now\n", False))
-                self.run_pass()
-                self.assertTrue((self.home / rel).is_symlink())
+        with mock.patch.object(am.os, "symlink", side_effect=late):
+            self.run_pass()
+        self.assertEqual((self.read(".newrc"), (self.home / ".newrc").is_symlink()), ("just now\n", False))
+        self.run_pass()
         self.assertEqual((self.read(".newrc"), self.read(".newrc.before-dotfiles")), ("managed\n", "just now\n"))
-        self.assertEqual(self.read(".tmux.conf"), "just now\n")
+
+    def save_before_move(self, rel: str, text: str) -> None:
+        """Run a pass in which an editor saves over ``rel`` at the last moment before it is moved out."""
+        real, name = am._rename, Path(rel).name
+
+        def late(folder: int, first: str, *args: Any, **kwargs: Any) -> None:
+            if first == name:
+                self.replace(rel, text)
+            real(folder, first, *args, **kwargs)
+
+        with mock.patch.object(am, "_rename", side_effect=late):
+            self.run_pass()
+
+    def test_second_save_while_the_first_is_taken_in_is_live(self) -> None:
+        self.install()
+        self.replace(".tmux.conf", "first save\n")
+        self.save_before_move(".tmux.conf", "second save\n")
+        self.assertEqual((self.read(".tmux.conf"), (self.home / ".tmux.conf").is_symlink()), ("second save\n", True))
+
+    def test_save_over_a_link_that_is_being_removed_is_kept(self) -> None:
+        self.install()
+        self.commit({".tmux.conf": None})
+        self.save_before_move(".tmux.conf", "just now\n")
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), (self.home / ".tmux.conf").is_symlink()), ("just now\n", True))
+
+    def test_live_edit_while_a_replaced_link_is_taken_in_is_saved(self) -> None:
+        self.install()
+        self.replace(".tmux.conf", "in home\n")
+        self.during_switch(lambda: (self.live / ".tmux.conf").write_text("in live\n"))
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), self.saved()), ("in home\n", {".tmux.conf": "in live\n"}))
+
+    def test_replaced_link_during_the_switch_meets_the_merge(self) -> None:
+        for mine, live, saved in (
+            ("mine\n", "one\ntwo\nthree\nfour\nFIVE\n", {".tmux.conf": "mine\n"}),
+            ("ONE\ntwo\nthree\nfour\nfive\n", "ONE\ntwo\nthree\nfour\nFIVE\n", {}),
+        ):
+            with self.subTest(mine):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                self.install()
+                self.commit({".tmux.conf": "one\ntwo\nthree\nfour\nFIVE\n"})
+                self.during_switch(lambda text=mine: self.replace(".tmux.conf", text))
+                self.run_pass()
+                self.assertEqual((self.read(".tmux.conf"), self.saved()), (live, saved))
+                self.assertEqual(self.run_pass().notes, [])
+
+    def test_edit_through_the_link_and_over_it_during_one_switch_are_both_kept(self) -> None:
+        self.install()
+        self.commit({".tmux.conf": TMUX + "six\n"})
+
+        def both() -> None:
+            (self.home / ".tmux.conf").write_text("through\n" + TMUX)
+            self.replace(".tmux.conf", TMUX.replace("three", "over"))
+
+        self.during_switch(both)
+        self.run_pass()
+        backup = self.cfg.base / "backup"
+        kept = "".join([self.read(".tmux.conf"), *(p.read_text() for p in backup.rglob("*") if p.is_file())])
+        self.assertEqual(("through\n" in kept, "over\n" in kept, "six\n" in self.read(".tmux.conf")), (True, True, True))
+
+    def test_versions_folder_that_is_a_link_is_refused(self) -> None:
+        other = self.dir / "other"
+        (other / ".new").mkdir(parents=True)
+        (other / ".new/user").write_text("precious\n")
+        self.old_layout()
+        self.cfg.versions.symlink_to(other)
+        with self.assertRaisesRegex(am.ApplyError, "versions is not a real folder"):
+            self.run_pass()
+        self.assertEqual((other / ".new/user").read_text(), "precious\n")
 
     def test_setting_aside_never_replaces_a_file(self) -> None:
         self.install()
@@ -572,7 +646,7 @@ class ApplyMerged(unittest.TestCase):
         folder = os.open(self.home, os.O_RDONLY)
         self.addCleanup(os.close, folder)
         with self.assertRaises(FileExistsError):
-            am._rename(folder, "a", "b")
+            am._rename(folder, "a", folder, "b")
         self.assertEqual((self.read("a"), self.read("b")), ("a", "b"))
 
     def during_switch(self, change: Callable[[], object]) -> None:
