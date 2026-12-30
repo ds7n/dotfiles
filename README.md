@@ -32,6 +32,10 @@ commit you did not merge.
 Each update is built as a complete folder in `dotfiles-live/versions`; then `home` is pointed
 at it in one step, so an update is live as a whole or not at all. The last 20 are kept.
 
+An update waits for a moment when no agent is running a sandboxed command, for at most 30
+minutes. Otherwise Claude Code can rename `~/.claude/settings.json`, `~/.claude/CLAUDE.md` and
+`~/.gitconfig` when that command ends. The next pass makes such missing links again.
+
 | To... | Do |
 |---|---|
 | Set it up, once | `python3 -I home/.config/systemd/apply-merged.py install` (run `stow -D` first if `~` links to a checkout) |

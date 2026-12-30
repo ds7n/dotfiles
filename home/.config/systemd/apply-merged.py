@@ -13,7 +13,9 @@ dotfiles-live/versions. One pass:
   3. Build a new version: the last approved commit combined with the local edits. On a
      conflict the merged version wins and the edit is saved in ~/.ssh/apply-merged/backup.
   4. Switch: repoint dotfiles-live/home in one step. Before it the old version is live, after
-     it the new one, so a pass that was killed has nothing to undo.
+     it the new one, so a pass that was killed has nothing to undo. It is done between two
+     sandboxed commands if possible: Claude Code renames links to its settings in ~ when
+     they lead somewhere else after a command than before it.
   5. Work out from the live version what else must be true (links in ~, this script's own
      copy, systemd) and make it so. Repeating this is always safe.
 
@@ -33,6 +35,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
@@ -60,6 +63,8 @@ KEEP_VERSIONS = 20
 KEEP_NOTES = 20
 BEFORE = "before-switch"  # The plain folder that was live before there were versions.
 ASIDE = ".before-dotfiles"
+GAP_WAIT = 60  # Seconds one pass waits for a moment without a sandboxed command.
+MAX_POSTPONED = 30 * 60  # Seconds after which an update goes live without such a moment.
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -457,6 +462,32 @@ def _systemctl(*args: str) -> None:
         raise ApplyError(f"systemctl {args[0]} failed: {done.stderr.strip()[:200]}")
 
 
+def _is_sandbox_running(proc: Path = Path("/proc")) -> bool:
+    """Whether any program runs in a bubblewrap sandbox, as the commands of agents do."""
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / "comm").read_bytes().strip() == b"bwrap":
+                return True
+        except OSError:  # It ended just now.
+            continue
+    return False
+
+
+def _wait_for_gap() -> bool:
+    """Wait for a moment without a sandboxed command. Returns whether there was one."""
+    quiet = False
+    for look in range(GAP_WAIT):
+        if look:
+            time.sleep(1)
+        # Twice in a row, because a sandbox looks at the links shortly before it starts.
+        before, quiet = quiet, not _is_sandbox_running()
+        if before and quiet:
+            return True
+    return False
+
+
 def _check_place(cfg: Config, *, create: bool = False) -> None:
     """Refuse a live folder that is reached through a link: agents can write above it."""
     try:
@@ -708,6 +739,18 @@ class _Pass:
                 self.notes.append(f"~/{rel}: not linked: {error}")
         self.state |= {"links": sorted(self.linked | linked & wanted), "linking": sorted(stale)}
 
+    def may_switch(self) -> bool:
+        """Whether an update may go live now, though a sandboxed command is running.
+
+        Not at first, but an agent that is always busy must not stop updates for good.
+        """
+        since = self.state.setdefault("postponed", time.time())
+        return not 0 <= time.time() - since < MAX_POSTPONED
+
+    def has_replaced_links(self) -> bool:
+        """Whether an edit was saved over a link in ~, so that taking it in needs a switch."""
+        return any(self._is_saved_over(rel) for rel in self.state.get("links", []))
+
     def _is_saved_over(self, rel: str) -> bool:
         """Whether a regular file is where a link was."""
         try:
@@ -819,6 +862,14 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bo
     if work.version is None and not installing:
         raise ApplyError(f"{cfg.root} is gone: run the install command to set it up again")
     out = last_approved(cfg, work.applied, fetch(cfg), approve, set(work.state.get("accepted", [])))
+    if not installing and (out.applied != work.applied or work.has_replaced_links()):
+        quiet = _wait_for_gap()
+        work = _Pass(cfg, _load_state(cfg))  # The user may have edited something in the meantime.
+        if out.applied != work.applied and not quiet and not work.may_switch():
+            work.notes.append(f"{out.applied[:12]}: goes live once no sandboxed command is running, or after {MAX_POSTPONED // 60} minutes")
+            out.applied = work.applied  # Local edits are still taken in: they have to work at once.
+    if out.applied != work.applied:
+        work.state.pop("postponed", None)
     old = tree(cfg, work.applied) if work.version else {}
     new = old if work.version and out.applied == work.applied else tree(cfg, out.applied)
     # A machine from before links were recorded has them all.
