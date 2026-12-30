@@ -5,33 +5,38 @@ A systemd user timer runs this outside every agent sandbox. It keeps its own cod
 and git data in ~/.ssh/apply-merged, which agents can neither read nor write, and never
 runs git inside a checkout an agent can write (its .git/config could run code).
 
-One pass:
+~ links to files under dotfiles-live/home, which is itself a link to one complete version in
+dotfiles-live/versions. One pass:
   1. Fetch the default branch.
   2. Walk the new commits in order. A commit that touches a guarded file counts only if
      GitHub says the owner merged its pull request. Stop at the first that does not.
-  3. Bring the live tree (~/.local/share/dotfiles-live) to the last approved commit.
-     Local edits there are kept, merged three ways; on a conflict the merged version wins
-     and the local copy is saved in ~/.ssh/apply-merged/backup.
-  4. Link the live files into ~ and write a status file agents can read.
+  3. Build a new version: the last approved commit combined with the local edits. On a
+     conflict the merged version wins and the edit is saved in ~/.ssh/apply-merged/backup.
+  4. Switch: repoint dotfiles-live/home in one step. Before it the old version is live, after
+     it the new one, so a pass that was killed has nothing to undo.
+  5. Work out from the live version what else must be true (links in ~, this script's own
+     copy, systemd) and make it so. Repeating this is always safe.
 
 Commands: run (default), install, status, accept SHA. Standard library only.
 """
 
 import argparse
-import difflib
+import ctypes
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -39,8 +44,7 @@ from typing import Any
 
 PACKAGE = "home"
 SELF = f"{PACKAGE}/.config/systemd/apply-merged.py"
-TIMER = f"{PACKAGE}/.config/systemd/user/apply-merged.timer"
-UNITS = f"{PACKAGE}/.config/systemd/"
+UNITS = ".config/systemd/"
 # Everything under home/ goes live, and most of it can run code or steer an agent. So all
 # of it is guarded except plain data files. A config that can name a program to run (bat's
 # pager, for one) is not plain data.
@@ -50,12 +54,26 @@ UNGUARDED = (
     f"{PACKAGE}/.config/glow/*",
     f"{PACKAGE}/.config/tailspin/*",
 )
-SKIP_LOCAL = ("*/.cc-writes/*", "*/settings.local.json", "*/__pycache__/*")
+# Where this job keeps its own files. No dotfile may be at, above or below one of these.
+RESERVED = (".ssh/apply-merged", ".local/share/dotfiles-live", ".local/state/apply-merged")
+KEEP_VERSIONS = 20
+KEEP_NOTES = 20
+BEFORE = "before-switch"  # The plain folder that was live before there were versions.
+ASIDE = ".before-dotfiles"
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class ApplyError(Exception):
     """A pass could not finish; the message is fit for the status file."""
+
+
+class BlockedError(Exception):
+    """A folder on the way to a path in ~ is a link or a file."""
+
+    def __init__(self, rel: str, *, is_link: bool) -> None:
+        super().__init__(f"~/{rel} is not a real folder")
+        self.rel = rel
+        self.is_link = is_link
 
 
 @dataclass(frozen=True)
@@ -78,19 +96,28 @@ class Config:
 
     @property
     def base(self) -> Path:
-        return self.home / ".ssh/apply-merged"
-
-    def backup(self) -> Path:
-        """A new backup folder. In ``base``, since a link planted in one could redirect a save."""
-        return self.base / "backup" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        """The job's own folder, closed to agents."""
+        return self.home / RESERVED[0]
 
     @property
     def live(self) -> Path:
-        return self.home / ".local/share/dotfiles-live"
+        """The folder with every version. Agents can read it, not write it."""
+        return self.home / RESERVED[1]
+
+    @property
+    def root(self) -> Path:
+        """The live version: a link to one folder in ``versions``."""
+        return self.live / PACKAGE
+
+    @property
+    def versions(self) -> Path:
+        """Every version kept, one folder each."""
+        return self.live / "versions"
 
     @property
     def status(self) -> Path:
-        return self.home / ".local/state/apply-merged/status.json"
+        """The report agents and the user read."""
+        return self.home / RESERVED[2] / "status.json"
 
 
 @dataclass(frozen=True)
@@ -101,6 +128,16 @@ class Entry:
     data: bytes
     perm: int | None = field(default=None, compare=False)
 
+    @property
+    def mark(self) -> str:
+        """Identifies everything about the file: mode, readers and content."""
+        return hashlib.sha256(f"{self.mode} {self.perm}\0".encode() + self.data).hexdigest()
+
+    @property
+    def is_placeholder(self) -> bool:
+        """Whether this is the empty read-only file agent sandboxes leave at protected names."""
+        return not self.data and self.perm is not None and not self.perm & 0o200
+
 
 @dataclass
 class Outcome:
@@ -110,9 +147,11 @@ class Outcome:
     waiting: str | None = None
     why: str | None = None
     notes: list[str] = field(default_factory=list)
+    recent: list[str] = field(default_factory=list)
 
 
 Approver = Callable[[Config, str], tuple[bool, str]]
+Files = dict[str, Entry]
 
 
 # --- git, isolated from every config an agent could write ---
@@ -141,15 +180,6 @@ def fetch(cfg: Config) -> str:
     return _git(cfg, "rev-parse", ref).decode().strip()
 
 
-def is_ancestor(cfg: Config, sha: str, of: str) -> bool:
-    """Whether ``sha`` is a known commit on the history of ``of``."""
-    try:
-        _git(cfg, "merge-base", "--is-ancestor", sha, of)
-    except ApplyError:
-        return False
-    return True
-
-
 def tree(cfg: Config, sha: str) -> dict[str, Entry]:
     """Return the package's files at a commit, by path inside the package."""
     files: dict[str, Entry] = {}
@@ -159,8 +189,8 @@ def tree(cfg: Config, sha: str) -> dict[str, Entry]:
         meta, path = line.split(b"\t", 1)
         mode, kind, blob = meta.decode().split()
         if kind != "blob":
-            raise ApplyError(f"{path.decode()} is a {kind}, not a file")
-        files[path.decode().removeprefix(f"{PACKAGE}/")] = Entry(mode, _git(cfg, "cat-file", "blob", blob))
+            raise ApplyError(f"{os.fsdecode(path)} is a {kind}, not a file")
+        files[os.fsdecode(path).removeprefix(f"{PACKAGE}/")] = Entry(mode, _git(cfg, "cat-file", "blob", blob))
     return files
 
 
@@ -201,8 +231,8 @@ def last_approved(cfg: Config, applied: str, tip: str, approve: Approver, accept
     if applied not in _git(cfg, "rev-list", "--first-parent", tip).decode().split():
         raise ApplyError(f"{applied[:12]} is not on the main line of {cfg.branch}, so going on could undo approved changes")
     for sha in _git(cfg, "rev-list", "--reverse", "--first-parent", f"{applied}..{tip}").decode().split():
-        changed = _git(cfg, "diff-tree", "-r", "-z", "--no-renames", "--name-only", f"{sha}^", sha).decode().split("\0")
-        if any(is_guarded(path) for path in changed if path) and sha not in accepted:
+        changed = _git(cfg, "diff-tree", "-r", "-z", "--no-renames", "--name-only", f"{sha}^", sha)
+        if any(is_guarded(path) for path in os.fsdecode(changed).split("\0") if path) and sha not in accepted:
             good, why = approve(cfg, sha)
             if not good:
                 out.waiting, out.why = sha, why
@@ -211,16 +241,125 @@ def last_approved(cfg: Config, applied: str, tip: str, approve: Approver, accept
     return out
 
 
-# --- the live tree ---
+# --- files ---
 
 
-def _read(path: Path) -> Entry | None:
-    if path.is_symlink():
-        return Entry("120000", os.readlink(path).encode())
-    if not path.is_file():
+def _read(name: Path | str, folder: int | None = None) -> Entry | None:
+    """Read a file or a link itself, never what a link leads to. None for anything else."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except FileNotFoundError:
         return None
-    perm = path.stat().st_mode & 0o755  # Only the owner ever gets to write.
-    return Entry("100755" if perm & 0o100 else "100644", path.read_bytes(), perm)
+    except OSError:
+        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            return Entry("120000", os.fsencode(os.readlink(name, dir_fd=folder)))
+        if stat.S_ISREG(info.st_mode):
+            raise
+        return None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        perm = info.st_mode & 0o755  # Only the owner ever gets to write.
+        return Entry("100755" if perm & 0o100 else "100644", handle.read(), perm)
+
+
+def _files(root: Path) -> Files:
+    """Read a whole version. A link to a folder counts as one entry."""
+
+    def stop(error: OSError) -> None:
+        raise error  # A folder that cannot be read must not count as deleted.
+
+    found = {}
+    for folder, dirs, names in os.walk(root, onerror=stop):
+        for name in [*names, *(d for d in dirs if Path(folder, d).is_symlink())]:
+            path = Path(folder, name)
+            entry = _read(path)
+            if entry is not None:
+                found[str(path.relative_to(root))] = entry
+    return dict(sorted(found.items()))
+
+
+def _create(path: Path, entry: Entry) -> None:
+    """Create a file or link that does not exist yet."""
+    if entry.mode == "120000":
+        path.symlink_to(os.fsdecode(entry.data))
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(entry.data)
+        os.fchmod(fd, entry.perm if entry.perm is not None else 0o755 if entry.mode == "100755" else 0o644)
+
+
+def _write(cfg: Config, rel: str, entry: Entry) -> Path:
+    """Replace a file in the job's own folder in one step."""
+    path, temp = cfg.base / rel, cfg.base / ".temp"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp.unlink(missing_ok=True)
+    _create(temp, entry)
+    temp.replace(path)
+    return path
+
+
+def _flush(*folders: Path) -> None:
+    """Write out the disks these folders are on, and no other (a dead network disk would hang)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    for folder in folders:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if libc.syncfs(fd):
+                raise OSError(ctypes.get_errno(), "could not write out the disk", str(folder))
+        finally:
+            os.close(fd)
+
+
+def _rename(folder: int, first: str, to: int, second: str, *, swap: bool = False) -> None:
+    """Rename between open folders, never over another file; or swap the two in one step."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(folder, os.fsencode(first), to, os.fsencode(second), 2 if swap else 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), first)
+
+
+@contextmanager
+def _parent(home: Path, rel: str, *, create: bool = False) -> Iterator[tuple[int, str]]:
+    """Open the folder of a path in ~, and give it with the last name of the path.
+
+    Agents can write most of ~, so nothing there is reached by its full path: every folder on
+    the way is opened in turn and must be a real one.
+    """
+    *folders, name = PurePosixPath(rel).parts
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for depth, part in enumerate(folders, 1):
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            try:
+                inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except NotADirectoryError:
+                info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                raise BlockedError("/".join(folders[:depth]), is_link=stat.S_ISLNK(info.st_mode)) from None
+            os.close(fd)
+            fd = inner
+        yield fd, name
+    finally:
+        os.close(fd)
+
+
+def _kind(name: str, folder: int) -> int | None:
+    """Return the file type of a name in an open folder, or None if there is nothing."""
+    try:
+        return stat.S_IFMT(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode)
+    except FileNotFoundError:
+        return None
+
+
+# --- combining a merge with local edits ---
 
 
 def _as_private_as(entry: Entry, local: Entry | None) -> Entry:
@@ -230,22 +369,6 @@ def _as_private_as(entry: Entry, local: Entry | None) -> Entry:
     wide = 0o755 if entry.mode == "100755" else 0o644
     readers = sum(wide & (0o7 << shift) for shift in (3, 0) if local.perm & (0o4 << shift))
     return replace(entry, perm=wide & 0o700 | readers)
-
-
-def _write(path: Path, entry: Entry) -> None:
-    """Replace a path atomically, never writing through a link that sits there."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".apply-")
-    temp = Path(name)
-    with os.fdopen(fd, "wb") as handle:
-        if entry.mode != "120000":
-            handle.write(entry.data)
-    if entry.mode == "120000":
-        temp.unlink()
-        temp.symlink_to(entry.data.decode())
-    else:
-        temp.chmod(entry.perm if entry.perm is not None else 0o755 if entry.mode == "100755" else 0o644)
-    temp.replace(path)
 
 
 def _merge(cfg: Config, base: Entry, new: Entry, local: Entry, rel: str) -> Entry | None:
@@ -267,185 +390,47 @@ def _merge(cfg: Config, base: Entry, new: Entry, local: Entry, rel: str) -> Entr
             json.loads(merged)
         except ValueError:
             return None
-    return Entry(new.mode, merged)
+    return Entry(new.mode if local.mode == base.mode else local.mode, merged)
 
 
-def _is_placeholder(path: Path) -> bool:
-    """Whether a path is the empty read-only file agent sandboxes leave at protected names."""
-    if path.is_symlink() or not path.is_file():
-        return False
-    info = path.stat()
-    return not info.st_size and not info.st_mode & 0o200
+@dataclass
+class Combined:
+    """A version to build, the local edits that did not make it, and what to tell the user."""
+
+    files: Files = field(default_factory=dict)
+    lost: Files = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
 
 
-def _blocked(root: Path, rel: str) -> Path | None:
-    """Return the topmost parent of ``rel`` under ``root`` that is not a real folder, if any."""
-    for parent in reversed(PurePosixPath(rel).parents[:-1]):
-        path = root / parent
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
-            return path
-    return None
+def combine(cfg: Config, old: Files, new: Files, local: Files) -> Combined:
+    """Work out the next version from two commits and what is live now. Changes nothing."""
+    out = Combined()
+    for rel in sorted(old.keys() | new.keys() | local.keys()):
+        base, target, mine = old.get(rel), new.get(rel), local.get(rel)
+        want = target
+        if base == target or mine == target:
+            want = mine  # Unchanged upstream: whatever you did to it stays, deleting it included.
+        elif mine is None and base is not None:
+            out.notes.append(f"{rel}: you had deleted it; restored because a merge changed it")
+        elif mine is not None and mine != base:
+            want = _merge(cfg, base, target, mine, rel) if base and target else None
+            if want is not None:
+                out.notes.append(f"{rel}: merged with your local edits")
+            else:
+                want = target
+                out.lost[rel] = mine
+        if want is not None:
+            out.files[rel] = want if want is mine else _as_private_as(want, mine)
+    # A name can't be both a file and a folder. Only one side of such a pair is in the commit.
+    for rel in list(out.files):
+        for above in map(str, PurePosixPath(rel).parents[:-1]):
+            if above in out.files and rel in out.files:
+                loser = rel if above in new else above
+                out.lost[loser] = out.files.pop(loser)
+    return out
 
 
-def _save_path(backup: Path, rel: Path | str) -> Path:
-    """Return a free path for ``rel`` in a backup, never one behind a link saved earlier."""
-    root, number = backup, 1
-    while _blocked(root, str(rel)) or os.path.lexists(root / rel):
-        number += 1
-        root = backup.with_name(f"{backup.name}-{number}")
-    (root / rel).parent.mkdir(parents=True, exist_ok=True)
-    return root / rel
-
-
-def adopt_edits(cfg: Config) -> list[str]:
-    """Take in edits saved over a link in ~.
-
-    Many editors save by replacing the file, which turns the link into a regular file. Its
-    content moves to the live tree, where it counts as a local edit, and the link is restored.
-    """
-    notes = []
-    for rel in list(_live_files(cfg)):
-        source, target = cfg.live / PACKAGE / rel, cfg.home / rel
-        if _blocked(cfg.home, rel) or target.is_symlink() or not target.is_file() or _is_placeholder(target):
-            continue
-        entry = _read(target)
-        if entry is None:
-            continue
-        _write(source, entry)
-        _write(target, Entry("120000", str(source).encode()))
-        notes.append(f"{rel}: kept your edit and restored its link")
-    return notes
-
-
-def update_live(cfg: Config, old: dict[str, Entry], new: dict[str, Entry], backup: Path) -> list[str]:
-    """Bring the live tree from ``old`` to ``new``, keeping local edits. Returns notes."""
-    notes = []
-    root = cfg.live / PACKAGE
-    # Removals first: a folder may be turning into a file, or a file into a folder.
-    for rel in sorted(old.keys() | new.keys(), key=lambda rel: (rel in new, rel)):
-        path = root / rel
-        base, target = old.get(rel), new.get(rel)
-        # Unchanged upstream: whatever you did to it stays, deleting it included.
-        if base == target:
-            continue
-        # Never read, write or delete through a folder that is really a link to elsewhere.
-        blocked = _blocked(root, rel)
-        local = None if blocked else _read(path)
-        if local == target:
-            continue
-        if blocked is None and local is None and base is not None and target is not None:
-            notes.append(f"{rel}: you had deleted it; restored because a merge changed it")
-        edited = local is not None and local != base
-        if edited and target is not None and base is not None and local is not None:
-            merged = _merge(cfg, base, target, local, rel)
-            if merged is not None:
-                _write(path, _as_private_as(merged, local))
-                notes.append(f"{rel}: merged with your local edits")
-                continue
-        if edited and local is not None:
-            saved = _save_path(backup, f"live/{rel}")
-            _write(saved, local)
-            notes.append(f"{rel}: your local edits conflicted; saved in {saved}")
-        if target is None:
-            if local is not None:
-                path.unlink()
-            for parent in path.parents:
-                if parent == root or not parent.is_dir() or any(parent.iterdir()):
-                    break
-                parent.rmdir()
-            continue
-        # Only files of yours that the repo does not track can still be in the way.
-        in_way = blocked or (path if path.is_dir() and not path.is_symlink() else None)
-        if in_way is not None:
-            saved = _save_path(backup, f"live/{in_way.relative_to(root)}")
-            shutil.move(in_way, saved)
-            notes.append(f"{in_way.relative_to(root)}: was in the way; moved to {saved}")
-        _write(path, _as_private_as(target, local))
-    return notes
-
-
-# --- links from ~ ---
-
-
-def _walk(root: Path) -> Iterator[str]:
-    """Yield every file and link under a folder. A link to a folder counts as one entry."""
-    for folder, dirs, names in os.walk(root):
-        dirs.sort()
-        for name in sorted([*names, *(d for d in dirs if Path(folder, d).is_symlink())]):
-            yield str(Path(folder, name).relative_to(root))
-
-
-def _live_files(cfg: Config) -> Iterator[str]:
-    return (rel for rel in _walk(cfg.live / PACKAGE) if not PurePosixPath(rel).name.startswith(".apply-"))
-
-
-def _set_aside(cfg: Config, path: Path, backup: Path) -> str:
-    saved = _save_path(backup, path.relative_to(cfg.home))
-    shutil.move(path, saved)
-    return f"~/{path.relative_to(cfg.home)}: moved to {saved}"
-
-
-def link_home(cfg: Config, backup: Path, checkout: Path | None = None) -> list[str]:
-    """Link every live file into ~. Anything else in the way is moved to the backup folder.
-
-    Args:
-        cfg: Paths.
-        backup: Where to move what is in the way.
-        checkout: A checkout whose links are replaced without a backup (they are links to
-            the same files this tree now serves).
-    """
-    notes = []
-    for rel in _live_files(cfg):
-        source, target = cfg.live / PACKAGE / rel, cfg.home / rel
-        blocked = _blocked(cfg.home, rel)
-        if blocked is not None:
-            notes.append(_set_aside(cfg, blocked, backup))
-        if target.is_symlink():
-            points_to = Path(os.path.normpath(target.parent / os.readlink(target)))
-            if points_to == source:
-                continue
-            if checkout is None or points_to != checkout / PACKAGE / rel:
-                notes.append(_set_aside(cfg, target, backup))
-        elif target.is_dir() and not any(target.iterdir()):
-            target.rmdir()
-        elif target.is_dir() and source.is_dir():
-            notes.append(f"~/{rel}: not linked, because a folder with files in it is there")
-            continue
-        elif target.exists():
-            notes.append(_set_aside(cfg, target, backup))
-        _write(target, Entry("120000", str(source).encode()))
-    return notes
-
-
-def unlink_removed(cfg: Config, removed: set[str]) -> None:
-    """Remove links in ~ to files that left the live tree."""
-    for rel in removed:
-        source, target = cfg.live / PACKAGE / rel, cfg.home / rel
-        if target.is_symlink() and os.readlink(target) == str(source) and not source.is_file():
-            target.unlink()
-
-
-def unlink_checkout(cfg: Config, checkout: Path, applied: str) -> list[str]:
-    """Remove links in ~ that still lead into the checkout, for files that are not live.
-
-    Such a link would let the checkout, which agents can write, keep deciding what runs. The
-    candidates are every path the package ever had, and what the checkout holds now.
-    """
-    past = _git(cfg, "log", "-z", "--no-renames", "--name-only", "--format=", applied, "--", f"{PACKAGE}/").decode().split("\0")
-    root = checkout / PACKAGE
-    rels = {path.strip("\n").removeprefix(f"{PACKAGE}/") for path in past if path.strip("\n")}
-    rels |= set(_walk(root))
-    rels |= {str(parent) for rel in rels for parent in PurePosixPath(rel).parents[:-1]}
-    notes = []
-    for rel in sorted(rels):
-        target = cfg.home / rel
-        if target.is_symlink() and Path(os.path.normpath(target.parent / os.readlink(target))) == root / rel:
-            target.unlink()
-            notes.append(f"~/{rel}: removed its link to the checkout, because it is not a live file")
-    return notes
-
-
-# --- state ---
+# --- one pass ---
 
 
 def _load_state(cfg: Config, *, installing: bool = False) -> dict[str, Any]:
@@ -453,6 +438,8 @@ def _load_state(cfg: Config, *, installing: bool = False) -> dict[str, Any]:
         state: dict[str, Any] = json.loads((cfg.base / "state.json").read_text())
     except FileNotFoundError:
         raise ApplyError("not installed: run the install command first") from None
+    except ValueError as error:
+        raise ApplyError(f"state.json is damaged: {error}") from None
     if not _SHA.fullmatch(str(state.get("applied"))):
         raise ApplyError("state.json has no valid applied commit")
     if not state.get("installed") and not installing:
@@ -460,8 +447,8 @@ def _load_state(cfg: Config, *, installing: bool = False) -> dict[str, Any]:
     return state
 
 
-def _save_json(path: Path, data: dict[str, Any]) -> None:
-    _write(path, Entry("100644", (json.dumps(data, indent=2) + "\n").encode()))
+def _save_state(cfg: Config, state: dict[str, Any]) -> None:
+    _write(cfg, "state.json", Entry("100600", (json.dumps(state, indent=2) + "\n").encode(), 0o600))
 
 
 def _systemctl(*args: str) -> None:
@@ -470,36 +457,391 @@ def _systemctl(*args: str) -> None:
         raise ApplyError(f"systemctl {args[0]} failed: {done.stderr.strip()[:200]}")
 
 
-def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, checkout: Path | None = None, reload: Callable[..., None] = _systemctl) -> Outcome:
-    """Do one pass and record it.
+def _check_place(cfg: Config, *, create: bool = False) -> None:
+    """Refuse a live folder that is reached through a link: agents can write above it."""
+    try:
+        with _parent(cfg.home, RESERVED[1], create=create) as (folder, name):
+            if _kind(name, folder) not in ((stat.S_IFDIR, None) if create else (stat.S_IFDIR,)):
+                raise BlockedError(RESERVED[1], is_link=True)
+        if cfg.versions.is_symlink():
+            raise BlockedError(f"{RESERVED[1]}/{cfg.versions.name}", is_link=True)
+    except (BlockedError, FileNotFoundError) as error:
+        raise ApplyError(f"the live folder is not where it should be: {error}") from None
+
+
+def _is_reserved(rel: str) -> bool:
+    return any(f"{rel}/".startswith(f"{own}/") or f"{own}/".startswith(f"{rel}/") for own in RESERVED)
+
+
+class _Pass:
+    """One pass over the live version. ``state`` is saved before each step that relies on it."""
+
+    def __init__(self, cfg: Config, state: dict[str, Any]) -> None:
+        self.cfg = cfg
+        self.state = state
+        self.notes: list[str] = []
+        self.version = self._current()
+        known = self.state.setdefault("versions", {}).get(self.version, {})
+        self.applied: str = known.get("sha", state["applied"])
+        self.local = _files(cfg.root) if self.version else {}
+        self.linked: set[str] = set()
+        self.settle()
+
+    def save(self) -> None:
+        _save_state(self.cfg, self.state)
+
+    def tell(self, note: str) -> None:
+        """Note something that happened. It stays in the status file for a while."""
+        self.notes.append(note)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.state["recent"] = [*self.state.get("recent", []), f"{stamp} {note}"][-KEEP_NOTES:]
+
+    def keep(self, rel: str, entry: Entry, why: str) -> None:
+        """Save a copy of an edit that is not going live. The same copy is saved only once."""
+        # A folder for each name and content, so no save can meet another one on its way.
+        mark = hashlib.sha256(os.fsencode(rel) + b"\0" + entry.mark.encode()).hexdigest()
+        saved = _write(self.cfg, f"backup/{mark[:16]}/{rel}", entry)
+        self.tell(f"{rel}: {why}; saved in {saved}")
+
+    def _current(self) -> str | None:
+        """Name the live version, finishing a switch that was killed half way."""
+        root, spare = self.cfg.root, self.cfg.live / ".next"
+        if spare.is_symlink():
+            spare.unlink()
+        elif spare.is_dir():
+            spare.rename(self.cfg.versions / BEFORE)
+        if not root.is_symlink():
+            return BEFORE if root.is_dir() else None
+        name = PurePosixPath(os.readlink(root)).name
+        folder = self.cfg.versions / name
+        if os.readlink(root) != f"versions/{name}" or folder.is_symlink() or not folder.is_dir():
+            raise ApplyError(f"{root} does not lead to a version")
+        return name
+
+    def _take_out(self, left: dict[str, str | None], *, swap: bool) -> None:
+        """Move names out of ~ into a folder that is kept like an old version.
+
+        Nothing in ~ is deleted or replaced directly: a program may be saving there right now.
+        Whatever was really there ends up in the folder, and ``late_changes`` looks at it, now
+        and as long as the folder is kept.
+
+        Args:
+            left: The names, each with the mark of the live content it was based on.
+            swap: Leave the link to the live file in its place.
+        """
+        version = f"{datetime.now():%Y%m%d-%H%M%S-%f}-taken"
+        self.state["versions"][version] = {"taken": True, "base": self._replaced(), "left": left}
+        self.save()
+        for rel in left:
+            out, link = self.cfg.versions / version / rel, str(self.cfg.root / rel)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            to = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with _parent(self.cfg.home, rel) as (folder, name):
+                    if swap:
+                        out.symlink_to(link)
+                    _rename(folder, name, to, name, swap=swap)
+            except (BlockedError, OSError) as error:
+                self.notes.append(f"~/{rel}: could not be moved: {error}")
+            finally:
+                os.close(to)
+            if out.is_symlink() and os.readlink(out) == link:
+                out.unlink()
+
+    def _replaced(self) -> str | None:
+        """Name the version that the live one replaced, until a pass has looked at it since."""
+        name: str | None = self.state["versions"].get(self.version, {}).get("replaces")
+        return name
+
+    def settle(self) -> None:
+        """Note which outside changes the live version has. It carries that list itself, so it is right after a kill."""
+        for version, rel, mark in self.state["versions"].get(self.version, {}).pop("took", []):
+            if info := self.state["versions"].get(version):
+                info["left"][rel] = mark
+                info["done"] = sorted({*info.get("done", []), rel})
+
+    def adopt_replaced_links(self) -> None:
+        """Take in edits saved over a link in ~, and restore the link.
+
+        Many editors save by replacing the file, which turns the link into a regular file.
+        """
+        left: dict[str, str | None] = {}
+        live = self.state["versions"].get(self.version, {})
+        # Saved before the last switch, it is an edit of the version from before. Unknown after a kill: then all may be.
+        early = set(live.get("merged", [])) & set(live.get("early", live.get("merged", [])))
+        before = self.state["versions"].get(self._replaced(), {}).get("left", {})
+        for rel, mine in self.local.items():
+            if rel not in self.state["links"]:
+                continue
+            try:
+                with _parent(self.cfg.home, rel) as (folder, name):
+                    if _kind(name, folder) == stat.S_IFREG and _read(name, folder):
+                        left[rel] = (rel in early and before.get(rel)) or mine.mark
+            except (BlockedError, FileNotFoundError):
+                continue
+            except OSError as error:
+                self.notes.append(f"{rel}: could not take in your edit: {error}")
+        if left:
+            self._take_out(left, swap=True)
+
+    def late_changes(self, old: Files) -> tuple[Files, list[tuple[str, str, str | None]]]:
+        """Add what the user changed outside the live version: in one that was replaced, or in ~.
+
+        Returns:
+            The live files with those changes, and what was looked at: version, name and mark.
+        """
+        mine, took = dict(self.local), []
+        for version, info in self.state["versions"].items():
+            left, folder = info.get("left"), self.cfg.versions / version
+            if version == self.version or left is None or not folder.is_dir():
+                continue
+            try:
+                now, taken = _files(folder), info.get("taken", False)
+            except OSError as error:  # It is not the live one, so it must not stop updates.
+                self.notes.append(f"versions/{version}: not looked at: {error}")
+                continue
+            if taken:
+                ours = {rel: Entry("120000", os.fsencode(self.cfg.root / rel)) for rel in left}
+                now = {rel: entry for rel, entry in now.items() if rel in left and entry != ours[rel] and not entry.is_placeholder}
+            # Deleting counts only right after the switch. Later it is just cleaning up.
+            for rel in sorted(now.keys() | (left.keys() if version == self._replaced() else set())):
+                entry, live = now.get(rel), mine.get(rel)
+                mark, live_mark = entry.mark if entry else None, live.mark if live else None
+                if mark == left.get(rel):
+                    continue
+                took.append((version, rel, mark))
+                if live_mark == left.get(rel):
+                    if taken and live and live not in (entry, old.get(rel)) and rel not in info.get("done", []):
+                        self.keep(rel, live, "edited both in ~ and in the live folder; the one in ~ is live, the other")
+                    self.tell(f"{rel}: took in a change made {'in ~' if taken else 'during an update'}")
+                    if entry:
+                        mine[rel] = entry
+                    else:
+                        del mine[rel]
+                elif entry and live and entry == live:
+                    if entry.perm is not None and live.perm is not None:  # The same text, but maybe made private.
+                        mine[rel] = replace(live, perm=live.perm & entry.perm)
+                elif entry and live:
+                    base = _read(self.cfg.versions / info["base"] / rel) if info.get("base") else None
+                    # Edited since, it is no base any more: the merge would undo that edit.
+                    both = _merge(self.cfg, base, live, entry, rel) if base and base.mark == left.get(rel) else None
+                    if both:
+                        mine[rel] = _as_private_as(both, entry)
+                        self.tell(f"{rel}: merged with a change made during an update")
+                    else:
+                        self.keep(rel, entry, "a change made during an update conflicted")
+                elif entry and not live:
+                    self.keep(rel, entry, "a change made during an update conflicted")
+
+        return mine, took
+
+    def switch(self, files: Files, sha: str, merged: list[str], took: list[tuple[str, str, str | None]]) -> None:
+        """Build a version and make it live. Everything before the last step can be repeated.
+
+        Args:
+            files: What the version holds.
+            sha: The commit it is based on.
+            merged: The files that commit changed.
+            took: The outside changes it has, from ``late_changes``.
+        """
+        cfg = self.cfg
+        name = f"{datetime.now():%Y%m%d-%H%M%S-%f}-{sha[:8]}"
+        build = cfg.versions / ".new"
+        if build.exists():
+            shutil.rmtree(build)
+        build.mkdir(parents=True)
+        cfg.live.chmod(0o700)  # A new folder does not know which old one was private.
+        for rel, entry in files.items():
+            (build / rel).parent.mkdir(parents=True, exist_ok=True)
+            _create(build / rel, entry)
+        versions = self.state["versions"]
+        now = {rel: entry.mark for rel, entry in self.local.items()}
+        versions[name] = {"sha": sha, "replaces": self.version, "merged": merged, "took": took}
+        if self.version:
+            # What it replaced stays on record: if this switch is never reached, it is looked at again.
+            versions[self.version] = {**versions.get(self.version, {}), "sha": self.applied, "left": now}
+        self.save()
+        build.rename(cfg.versions / name)
+        _flush(cfg.live, cfg.base)  # After a power cut the switch must not be there without the files.
+        spare = cfg.live / ".next"
+        spare.symlink_to(f"versions/{name}")
+        if self.version == BEFORE:
+            folder = os.open(cfg.live, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                _rename(folder, spare.name, folder, cfg.root.name, swap=True)
+            finally:
+                os.close(folder)
+            spare.rename(cfg.versions / BEFORE)
+        else:
+            spare.replace(cfg.root)
+        versions[name]["early"] = [rel for rel in self.state["links"] if self._is_saved_over(rel)]
+        self.version, self.applied, self.local = name, sha, files
+
+    def link_home(self) -> None:
+        """Make ~ link to every live file, and remove links to files that are gone."""
+        linked = set(self.state["links"])
+        wanted = {rel for rel in self.local if not _is_reserved(rel)}
+        self.notes += [f"{rel}: not linked, because the update job keeps its own files there" for rel in self.local if rel not in wanted]
+        # "links" were certainly made. "linking" may have been, if a pass is killed from here on.
+        stale = (linked | set(self.state.get("linking", []))) - wanted
+        self.state["linking"] = sorted(stale | wanted)
+        self.save()
+        for rel in stale & linked:
+            try:
+                with _parent(self.cfg.home, rel) as (folder, name):
+                    if _kind(name, folder) == stat.S_IFREG:  # Saved over the link just as a merge removed the file.
+                        self._set_aside(rel, folder, name)
+            except (BlockedError, OSError):
+                continue
+        gone = {rel for rel in stale if self._is_linked(rel) is not False}  # The unsure ones wait for a later pass.
+        ours = [rel for rel in sorted(gone) if self._is_linked(rel)]
+        if ours:
+            self._take_out(dict.fromkeys(ours), swap=False)
+        stale = {rel for rel in gone if self._is_linked(rel) is not False}
+        for rel in sorted(wanted):
+            try:
+                if self._link(rel, was_linked=rel in linked):
+                    self.linked.add(rel)
+            except FileExistsError:
+                continue  # Something was saved there just now; the next pass deals with it.
+            except (BlockedError, OSError) as error:
+                self.notes.append(f"~/{rel}: not linked: {error}")
+        self.state |= {"links": sorted(self.linked | linked & wanted), "linking": sorted(stale)}
+
+    def _is_saved_over(self, rel: str) -> bool:
+        """Whether a regular file is where a link was."""
+        try:
+            with _parent(self.cfg.home, rel) as (folder, name):
+                return _kind(name, folder) == stat.S_IFREG
+        except (BlockedError, OSError):
+            return False
+
+    def _is_linked(self, rel: str) -> bool | None:
+        """Whether a path in ~ is the link this job makes. None if that can't be seen now."""
+        try:
+            with _parent(self.cfg.home, rel) as (folder, name):
+                return _kind(name, folder) == stat.S_IFLNK and os.readlink(name, dir_fd=folder) == str(self.cfg.root / rel)
+        except FileNotFoundError:
+            return False
+        except (BlockedError, OSError):
+            return None
+
+    def _link(self, rel: str, *, was_linked: bool) -> bool:
+        """Make one link, only where there is nothing. Returns whether it is there now."""
+        source = self.cfg.root / rel
+        try:
+            with _parent(self.cfg.home, rel, create=True) as (folder, name):
+                kind = _kind(name, folder)
+                if kind == stat.S_IFLNK:
+                    text = os.readlink(name, dir_fd=folder)
+                    if os.path.normpath(self.cfg.home / PurePosixPath(rel).parent / text) == str(source):
+                        return True
+                elif kind == stat.S_IFDIR:
+                    if source.is_dir():
+                        self.notes.append(f"~/{rel}: not linked, because a folder is there")
+                        return False
+                    try:
+                        os.rmdir(name, dir_fd=folder)
+                        kind = None
+                    except OSError:
+                        pass  # Not empty.
+                elif kind == stat.S_IFREG and was_linked:
+                    return False  # Saved over the link just now; the next pass takes it in.
+                if kind is not None:
+                    self._set_aside(rel, folder, name)
+                os.symlink(source, name, dir_fd=folder)
+                return True
+        except BlockedError as error:
+            if error.is_link:
+                raise
+            with _parent(self.cfg.home, error.rel) as (folder, name):
+                self._set_aside(error.rel, folder, name)
+            return self._link(rel, was_linked=was_linked)
+
+    def _set_aside(self, rel: str, folder: int, name: str) -> None:
+        """Rename something of the user's in place, to a free name."""
+        free, number = f"{name}{ASIDE}", 1
+        while _kind(free, folder) is not None:
+            number += 1
+            free = f"{name}{ASIDE}-{number}"
+        self.tell(f"~/{rel}: was in the way; renamed to {free}")
+        self.save()
+        _rename(folder, name, folder, free)
+
+    def update_self(self, new: Files) -> None:
+        """Install the merged version of this script. Local edits to it do not count."""
+        own, path = new.get(SELF.removeprefix(f"{PACKAGE}/")), self.cfg.base / "apply-merged.py"
+        now = _read(path)
+        if own is None or own == now:
+            return
+        if now is not None:
+            _write(self.cfg, "apply-merged.prev.py", now)
+        _write(self.cfg, "apply-merged.py", own)
+
+    def prune(self) -> None:
+        """Delete the oldest versions, and the oldest folders with what was moved out of ~."""
+        # A stopped pass can leave a record without a folder.
+        there = [name for name in self.state["versions"] if (self.cfg.versions / name).is_dir()]
+        names = sorted(name for name in there if name not in (self.version, BEFORE))
+        taken = [name for name in names if self.state["versions"][name].get("taken")]
+        whole = [name for name in names if name not in taken]
+        gone = [*whole[: -(KEEP_VERSIONS - 1)], *taken[:-KEEP_VERSIONS]]
+        known = self.state["versions"].items()
+        self.state["versions"] = {name: info for name, info in known if name in there and name not in gone}
+        self.save()  # First, or half a deleted version would look like the user's work.
+        for name in gone:
+            shutil.rmtree(self.cfg.versions / name, ignore_errors=True)
+
+    def reload(self, systemctl: Callable[..., None]) -> None:
+        """Tell systemd about changed units, again and again until it surely worked."""
+        units = "".join(f"{rel}\0{self.local[rel].mark}\0" for rel in sorted(self.linked) if rel.startswith(UNITS))
+        mark = hashlib.sha256(os.fsencode(units)).hexdigest()
+        if self.state.get("reloaded") == mark:
+            return
+        self.state["reloaded"] = None  # From here on nobody knows what systemd has loaded.
+        self.save()
+        systemctl("daemon-reload")
+        self.state["reloaded"] = mark
+        self.save()
+
+
+def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bool = False, reload: Callable[..., None] = _systemctl) -> Outcome:
+    """Do one pass.
 
     Args:
         cfg: Paths and repo.
         approve: Decides whether a guarded commit was approved.
-        checkout: Set during install only. See ``link_home``.
+        installing: Set by ``install`` only: there may be no live version yet.
         reload: Called with ``daemon-reload`` when unit files changed.
     """
-    state = _load_state(cfg, installing=checkout is not None)
-    applied = state["applied"]
-    out = last_approved(cfg, applied, fetch(cfg), approve, set(state.get("accepted", [])))
-    old, new = tree(cfg, applied), tree(cfg, out.applied)
-    backup = cfg.backup()
-    if checkout is None:  # During install, a file in ~ was never one of our links.
-        out.notes += adopt_edits(cfg)
-    out.notes += update_live(cfg, old, new, backup)
-    unlink_removed(cfg, old.keys() - new.keys())
-    out.notes += link_home(cfg, backup, checkout)
-    if checkout is not None:
-        out.notes += unlink_checkout(cfg, checkout, out.applied)
-    own = new.get(SELF.removeprefix(f"{PACKAGE}/"))
-    if own is not None:
-        _write(cfg.base / "apply-merged.py", own)
-    units = UNITS.removeprefix(f"{PACKAGE}/")
-    if any(rel.startswith(units) and old.get(rel) != new.get(rel) for rel in old.keys() | new.keys()):
-        reload("daemon-reload")
-    # Last, so a pass that failed part way is repeated in full.
-    _save_json(cfg.base / "state.json", {**state, "applied": out.applied})
-    return out
+    _check_place(cfg)
+    work = _Pass(cfg, _load_state(cfg, installing=installing))
+    if work.version is None and not installing:
+        raise ApplyError(f"{cfg.root} is gone: run the install command to set it up again")
+    out = last_approved(cfg, work.applied, fetch(cfg), approve, set(work.state.get("accepted", [])))
+    old = tree(cfg, work.applied) if work.version else {}
+    new = old if work.version and out.applied == work.applied else tree(cfg, out.applied)
+    # A machine from before links were recorded has them all.
+    work.state.setdefault("links", sorted(rel for rel in old.keys() | work.local.keys() if not _is_reserved(rel)))
+    work.adopt_replaced_links()
+    mine, took = work.late_changes(old)
+    result = combine(cfg, old, new, mine)
+    for note in result.notes:
+        work.tell(note)
+    for rel, entry in result.lost.items():
+        work.keep(rel, entry, "your local version conflicted with a merge")
+    live = {rel: entry.mark for rel, entry in work.local.items()}
+    if {rel: entry.mark for rel, entry in result.files.items()} != live or work.version in (None, BEFORE):
+        work.switch(result.files, out.applied, sorted(rel for rel in old.keys() | new.keys() if old.get(rel) != new.get(rel)), took)
+    else:
+        work.state["versions"].setdefault(work.version, {}).update(sha=out.applied, replaces=None, took=took)
+    work.state["applied"] = out.applied
+    work.settle()
+    work.link_home()
+    work.update_self(new)
+    work.prune()
+    work.reload(reload)
+    return replace(out, notes=work.notes, recent=work.state.get("recent", []))
 
 
 def write_status(cfg: Config, *, out: Outcome | None = None, error: str | None = None) -> None:
@@ -508,126 +850,66 @@ def write_status(cfg: Config, *, out: Outcome | None = None, error: str | None =
     if error is not None:
         status["error"] = error
     if out is not None:
-        status |= {"applied": out.applied, "waiting": out.waiting, "why": out.why, "notes": out.notes}
+        status |= {"applied": out.applied, "waiting": out.waiting, "why": out.why, "notes": out.notes, "recent": out.recent}
         if out.waiting:
             status["ok"] = False
-    blocked = _blocked(cfg.home, str(cfg.status.relative_to(cfg.home)))
-    if blocked is not None:  # A link here could aim the report at a protected folder.
-        print(f"apply-merged: no status written, because {blocked} is not a real folder", file=sys.stderr)
-        return
-    _save_json(cfg.status, status)
+    try:
+        with _parent(cfg.home, str(cfg.status.relative_to(cfg.home)), create=True) as (folder, name):
+            temp = f"{name}.new"  # The folder is this job's own.
+            if _kind(temp, folder) is not None:
+                os.unlink(temp, dir_fd=folder)
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=folder)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(status, indent=2) + "\n")
+            os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except (BlockedError, OSError) as problem:  # A link here could aim the report at a protected folder.
+        print(f"apply-merged: no status written: {problem}", file=sys.stderr)
 
 
 # --- install ---
 
 
-def checkout_head(checkout: Path, branch: str) -> str | None:
-    """Read a checkout's branch commit from its files, without running git in it."""
-    git_dir = checkout / ".git"
-    loose = git_dir / "refs/heads" / branch
-    if loose.is_file():
-        found = loose.read_text().strip()
-        return found if _SHA.fullmatch(found) else None
-    packed = git_dir / "packed-refs"
-    for line in packed.read_text().splitlines() if packed.is_file() else []:
-        if line.endswith(f" refs/heads/{branch}") and _SHA.fullmatch(line[:40]):
-            return line[:40]
-    return None
-
-
-def _package_files(root: Path) -> dict[str, Entry]:
-    """Read what a package folder holds now, committed or not."""
-    files = {}
-    for rel in _walk(root):
-        path = root / rel
-        if _is_placeholder(path) or any(fnmatch.fnmatchcase(f"/{rel}", glob) for glob in SKIP_LOCAL):
-            continue
-        entry = _read(path)
-        if entry is not None:
-            files[rel] = entry
-    return files
-
-
-def _printable(text: str) -> str:
-    """Escape control and invisible characters, so a file cannot disguise what it holds."""
-    return "".join(c if c in "\n\t" or unicodedata.category(c)[0] != "C" else c.encode("unicode_escape").decode() for c in text)
-
-
-def describe_edits(known: dict[str, Entry], local: dict[str, Entry]) -> str:
-    """Return a diff of every local file that differs from the commit, deleted ones included."""
-    parts = []
-    for rel in sorted(known.keys() | local.keys()):
-        old, new = known.get(rel), local.get(rel)
-        if old == new:
-            continue
-        if new is None:
-            parts.append(f"\n=== {rel} (deleted, stays deleted)\n")
-            continue
-        label = "changed" if old else "not in the repo"
-        parts.append(f"\n=== {rel} ({label}, mode {new.mode})\n")
-        before = old.data.decode(errors="backslashreplace").splitlines() if old else []
-        after = new.data.decode(errors="backslashreplace").splitlines()
-        parts += [f"{line}\n" for line in list(difflib.unified_diff(before, after, lineterm=""))[2:]]
-    return _printable("".join(parts))
-
-
 def ask_user(question: str) -> bool:
-    """Show what is about to go live and ask. Without a terminal the answer is no."""
+    """Ask before anything goes live. Without a terminal the answer is no."""
     print(question)
     return sys.stdin.isatty() and input("Make this live? [y/N] ").strip().lower() in ("y", "yes")
 
 
 def install(
     cfg: Config,
-    checkout: Path,
     approve: Approver = merged_by_owner,
     systemctl: Callable[..., None] = _systemctl,
     confirm: Callable[[str], bool] = ask_user,
 ) -> Outcome:
-    """Set up the job: copy what is live now, then do a first pass over it.
+    """Set the job up on a machine without it, or set it up again if the live version is gone.
 
-    An agent can write the checkout, so its commit and its local edits go live only once
-    ``confirm`` has been shown them. The live tree is then replaced by exactly what was shown;
-    one that was already there is moved to the backup folder. An install that failed part way
-    can be run again: it carries on from the live tree, and shows and asks again.
+    Everything on the default branch so far is trusted once the user confirms it. Dotfiles
+    already in ~ are renamed, not deleted. An install that was stopped can be run again.
     """
-    state_file = cfg.base / "state.json"
-    if state_file.exists() and _load_state(cfg, installing=True).get("installed"):
-        raise ApplyError(f"already installed in {cfg.base}")
-    if not (checkout / PACKAGE).is_dir():
-        raise ApplyError(f"{checkout} is not a dotfiles checkout")
     cfg.base.mkdir(parents=True, exist_ok=True)
     cfg.base.chmod(0o700)
-    if state_file.exists():
-        base, source = str(_load_state(cfg, installing=True)["applied"]), cfg.live
-    else:
-        tip, head, source = fetch(cfg), checkout_head(checkout, cfg.branch), checkout
-        if head is None or not is_ancestor(cfg, head, tip):
-            raise ApplyError(f"the {cfg.branch} branch of {checkout} is not on GitHub's {cfg.branch}; update it first")
-        base = head
-        first = last_approved(cfg, base, tip, approve, set())
-        if not {SELF.removeprefix(f"{PACKAGE}/"), TIMER.removeprefix(f"{PACKAGE}/")} <= tree(cfg, first.applied).keys():
-            raise ApplyError(f"the apply job itself is not on an approved commit yet ({first.why or 'merge its pull request first'})")
-    local = _package_files(source / PACKAGE)
-    subject = _printable(_git(cfg, "log", "-1", "--format=%s", base).decode(errors="replace").strip())
-    edits = describe_edits(tree(cfg, base), local) or "\nNo local edits.\n"
-    if not confirm(f"{edits}\nStarting point: {base[:12]} ({subject}), with the local edits above."):
-        raise ApplyError("not confirmed, so nothing was changed")
-    # Built where agents cannot write, so nothing can be slipped in before it goes live.
-    with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
-        staged = Path(folder, "live")
-        (staged / PACKAGE).mkdir(parents=True)
-        for rel, entry in local.items():
-            _write(staged / PACKAGE / rel, entry)
-        if cfg.live.is_symlink() or cfg.live.exists():
-            _set_aside(cfg, cfg.live, cfg.backup())
-        cfg.live.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(staged, cfg.live)
-    _save_json(state_file, {"applied": base, "accepted": [], "installed": False})
-    out = run_pass(cfg, approve, checkout=checkout, reload=systemctl)
-    systemctl("daemon-reload")
+    _check_place(cfg, create=True)
+    state = _load_state(cfg, installing=True) if (cfg.base / "state.json").exists() else None
+    if state and state.get("installed") and cfg.root.exists():
+        raise ApplyError(f"already installed in {cfg.base}")
+    if state is None or not cfg.root.exists():
+        tip = fetch(cfg)
+        if SELF.removeprefix(f"{PACKAGE}/") not in tree(cfg, tip):
+            raise ApplyError(f"the {cfg.branch} branch does not have the apply job")
+        subject = _git(cfg, "log", "-1", "--format=%s", tip).decode(errors="replace").strip()
+        if not confirm(f"This makes everything on {cfg.repo} {cfg.branch} live, up to {tip[:12]} ({subject!a})."):
+            raise ApplyError("not confirmed, so nothing was changed")
+        if os.path.lexists(cfg.live):  # Nobody has checked what is in it.
+            number = 1
+            while os.path.lexists(cfg.live.with_name(f"{cfg.live.name}{ASIDE}-{number}")):
+                number += 1
+            cfg.live.rename(cfg.live.with_name(f"{cfg.live.name}{ASIDE}-{number}"))
+        kept: dict[str, Any] = {key: state[key] for key in ("accepted", "links", "linking", "recent") if key in state} if state else {}
+        _save_state(cfg, {**kept, "applied": tip, "installed": False})
+    cfg.live.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out = run_pass(cfg, approve, installing=True, reload=systemctl)
     systemctl("enable", "--now", "apply-merged.timer")
-    _save_json(state_file, {**_load_state(cfg, installing=True), "installed": True})
+    _save_state(cfg, {**_load_state(cfg, installing=True), "installed": True})
     return out
 
 
@@ -636,7 +918,7 @@ def accept(cfg: Config, sha: str) -> None:
     if not _SHA.fullmatch(sha):
         raise ApplyError("give the full 40-character commit id")
     state = _load_state(cfg)
-    _save_json(cfg.base / "state.json", {**state, "accepted": sorted({*state.get("accepted", []), sha})})
+    _save_state(cfg, {**state, "accepted": sorted({*state.get("accepted", []), sha})})
 
 
 # --- command line ---
@@ -647,7 +929,8 @@ def _describe(out: Outcome) -> str:
     lines = [f"{green}live at {out.applied[:12]}{off}"]
     if out.waiting:
         lines.append(f"{yellow}not applied: {out.waiting[:12]}: {out.why}{off}")
-    return "\n".join([*lines, *(f"  {note}" for note in out.notes)])
+    # A file name need not be text.
+    return "\n".join([*lines, *(f"  {note.encode(errors='backslashreplace').decode()}" for note in out.notes)])
 
 
 def main() -> int:
@@ -655,8 +938,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Apply dotfiles the owner merged on GitHub to this machine.")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("run", help="do one pass (what the timer runs)")
-    setup = commands.add_parser("install", help="set the job up on this machine, once")
-    setup.add_argument("-c", "--checkout", type=Path, default=Path.home() / "proj/dotfiles", help="the checkout ~ links into now")
+    commands.add_parser("install", help="set the job up on this machine, once")
     commands.add_parser("status", help="print the last status")
     approve = commands.add_parser("accept", help="approve one commit by hand")
     approve.add_argument("sha")
@@ -673,12 +955,13 @@ def main() -> int:
                 accept(cfg, args.sha)
                 print("accepted; the next pass applies it")
                 return 0
-            out = install(cfg, args.checkout.resolve()) if args.command == "install" else run_pass(cfg)
-    except (ApplyError, OSError) as error:
-        print(f"apply-merged: {error}", file=sys.stderr)
-        write_status(cfg, error=str(error))
+            out = install(cfg) if args.command == "install" else run_pass(cfg)
+            write_status(cfg, out=out)
+    except Exception as error:  # noqa: BLE001 - whatever stops a pass must reach the status file
+        message = str(error) if isinstance(error, ApplyError | OSError) else f"{type(error).__name__}: {error}"
+        print(f"apply-merged: {ascii(message)[1:-1]}", file=sys.stderr)
+        write_status(cfg, error=message)
         return 1
-    write_status(cfg, out=out)
     print(_describe(out))
     return 0
 

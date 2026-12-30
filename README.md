@@ -24,20 +24,26 @@ Preview without changing anything: `./install.sh -n`
 
 ## Merged changes go live by themselves
 
-On a machine with the `apply-merged` job, `~` links into `~/.local/share/dotfiles-live`, not
-into a checkout. Every two minutes the job fetches `main` and applies commits whose pull
+On a machine with the `apply-merged` job, `~` links into `~/.local/share/dotfiles-live/home`,
+not into a checkout. Every two minutes the job fetches `main` and applies commits whose pull
 request **you** merged (theme and display data need no approval). It stops at the first
 commit you did not merge.
 
+Each update is built as a complete folder in `dotfiles-live/versions`; then `home` is pointed
+at it in one step, so an update is live as a whole or not at all. The last 20 are kept.
+
 | To... | Do |
 |---|---|
-| Set it up, once | `python3 -I home/.config/systemd/apply-merged.py install -c <checkout ~ links into now>` (shows the checkout's local edits and asks before anything goes live) |
+| Set it up, once | `python3 -I home/.config/systemd/apply-merged.py install` (run `stow -D` first if `~` links to a checkout) |
 | See its state | `python3 -I ~/.ssh/apply-merged/apply-merged.py status` |
 | Approve a commit it refused | `python3 -I ~/.ssh/apply-merged/apply-merged.py accept <sha>` |
+| Recover from a broken update of the job itself | Merge a revert on GitHub, then `cp ~/.ssh/apply-merged/apply-merged.prev.py ~/.ssh/apply-merged/apply-merged.py` |
 
-Editing `~/.tmux.conf` and friends still works at once. Such local edits are kept and merged
-with later changes, and a file you delete from the live folder stays deleted; if they conflict, the merged version wins and yours is saved in
-`~/.ssh/apply-merged/backup/`. Don't run `install.sh` on such a machine: it links `~` back to the checkout.
+- **Local edits:** editing `~/.tmux.conf` and friends still works at once. The edits are carried
+  along and combined with later changes. If they conflict, the merged version wins and yours is
+  saved in `~/.ssh/apply-merged/backup/`; the status lists it under `recent`.
+- **Your own file where a new link goes:** renamed to `<name>.before-dotfiles`.
+- **Don't run `install.sh`** on such a machine: it links `~` back to the checkout.
 
 ## Agents
 
