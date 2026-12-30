@@ -1,5 +1,6 @@
 """Tests for home/.config/systemd/apply-merged.py against real git repos and a fake home."""
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -681,14 +682,93 @@ class ApplyMerged(unittest.TestCase):
             am.install(self.cfg, self.checkout, self.approve, broken, self.confirm)
         self.revert()
 
+    def everything(self) -> dict[str, bytes | str]:
+        """Every file and link in ~, the job's own folder and its backups included."""
+        paths = [path for path in self.home.rglob("*") if path.is_symlink() or path.is_file()]
+        return {str(path): os.readlink(path) if path.is_symlink() else path.read_bytes() for path in paths}
+
+    def test_declining_with_a_conflicting_edit_saves_nothing_and_accepting_saves_it_once(self) -> None:
+        self.half_installed()
+        (self.live / ".tmux.conf").write_text("mine\n")
+        before = self.everything()
+        self.answer = False
+        for _ in range(2):
+            with self.assertRaisesRegex(am.ApplyError, "not confirmed, so nothing was changed"):
+                self.install()
+            self.assertEqual(self.everything(), before)
+
+        self.answer = True
+        notes = self.install().notes
+        self.assertEqual((self.home / ".tmux.conf").read_text(), self.TEXT)
+        [note] = [note for note in notes if note.startswith(".tmux.conf")]
+        saved = [path for path in (self.cfg.base / "backup").rglob(".tmux.conf") if str(path) in note]
+        self.assertEqual([path.read_text() for path in saved], ["mine\n"])
+
+    def test_undo_stopped_before_it_removed_a_link_is_finished_later(self) -> None:
+        self.install()
+        self.failed_pass({".newrc": "x\n"})
+        self.revert()
+        with mock.patch.object(am, "unlink_removed", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.run_pass()
+        self.assertTrue((self.home / ".newrc").is_symlink())
+        self.assertFalse((self.live / ".newrc").exists())
+        self.run_pass()
+        self.assertFalse((self.home / ".newrc").is_symlink())
+
+    def stop_at(self, step: int) -> bool:
+        """Run a pass that is cut off before its ``step``-th change on disk. False if it finished."""
+        left = step
+
+        def counted(real: Any) -> Any:
+            def change(*args: Any, **kwargs: Any) -> Any:
+                nonlocal left
+                left -= 1
+                if left == 0:
+                    raise InterruptedError
+                return real(*args, **kwargs)
+
+            return change
+
+        names = [(am, "_write"), (am.shutil, "move"), (am.Path, "unlink"), (am.Path, "symlink_to"), (am.Path, "rmdir")]
+        with contextlib.ExitStack() as stack:
+            for owner, name in names:
+                stack.enter_context(mock.patch.object(owner, name, counted(getattr(owner, name))))
+            try:
+                self.run_pass()
+            except InterruptedError:
+                return True
+        return False
+
+    def test_a_stop_at_any_change_is_undone_after_a_revert(self) -> None:
+        self.install()
+        (self.live / ".claude/CLAUDE.md").write_text("rules\nmine\n")
+        job = str(self.cfg.base)
+
+        def visible() -> dict[str, bytes | str]:
+            return {path: held for path, held in self.everything().items() if not path.startswith(job)}
+
+        before = visible()
+        change = {".tmux.conf": "bad\n", ".newrc": "x\n", ".claude/themes/t.json": None, self.UNIT: "[Timer]\nOnBootSec=1\n"}
+        for first in range(1, 60):
+            self.commit(change)
+            stopped = self.stop_at(first)
+            self.revert()
+            if not stopped:
+                break
+            with self.subTest(first=first):
+                self.stop_at(first % 7 + 1)  # The recovery is cut off as well.
+                self.run_pass()
+                self.assertEqual(visible(), before)
+        self.assertGreater(first, 10)
+        self.assertLess(first, 59)
+
     def test_declining_a_retried_install_changes_nothing(self) -> None:
         self.half_installed()
-        paths = [self.live / ".tmux.conf", self.live / "new.sh", self.live / self.UNIT, self.cfg.base / "journal.json"]
-        before = [path.read_bytes() for path in paths]
+        before = self.everything()
         self.answer = False
         with self.assertRaisesRegex(am.ApplyError, "not confirmed, so nothing was changed"):
             self.install()
-        self.assertEqual([path.read_bytes() for path in paths], before)
+        self.assertEqual(self.everything(), before)
         self.assertEqual((self.home / ".tmux.conf").read_text(), "bad\n")
         self.assertEqual((self.home / "new.sh").read_text(), "x\n")
 

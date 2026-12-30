@@ -239,15 +239,19 @@ def _write(path: Path, entry: Entry) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".apply-")
     temp = Path(name)
-    with os.fdopen(fd, "wb") as handle:
-        if entry.mode != "120000":
-            handle.write(entry.data)
-    if entry.mode == "120000":
-        temp.unlink()
-        temp.symlink_to(entry.data.decode())
-    else:
-        temp.chmod(entry.perm if entry.perm is not None else 0o755 if entry.mode == "100755" else 0o644)
-    temp.replace(path)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if entry.mode != "120000":
+                handle.write(entry.data)
+        if entry.mode == "120000":
+            temp.unlink()
+            temp.symlink_to(entry.data.decode())
+        else:
+            temp.chmod(entry.perm if entry.perm is not None else 0o755 if entry.mode == "100755" else 0o644)
+        temp.replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 def _pack(entry: Entry | None) -> list[Any] | None:
@@ -444,7 +448,8 @@ def undo(cfg: Config, journal: Journal, backup: Path, live: Path) -> tuple[list[
     """Undo in ``live`` what an unfinished pass changed, keeping edits made since.
 
     Returns:
-        Notes, and the files that left the tree.
+        Notes, and the files that are not in the tree without the pass. That includes one an
+        interrupted undo already removed: its link in ~ may still be there.
     """
     root = live / PACKAGE
     was: dict[str, Entry] = {}
@@ -457,7 +462,8 @@ def undo(cfg: Config, journal: Journal, backup: Path, live: Path) -> tuple[list[
             was[rel] = before
         if after is not None:
             wrote[rel] = after
-    return update_live(cfg, wrote, was, backup, live=live), wrote.keys() - was.keys()
+    added = {rel for rel, (before, after) in journal.files.items() if before is None and after is not None}
+    return update_live(cfg, wrote, was, backup, live=live), added
 
 
 def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
@@ -472,6 +478,25 @@ def roll_back(cfg: Config, journal: Journal, backup: Path) -> list[str]:
     unlink_removed(cfg, removed)
     journal.rolled_back()
     return notes
+
+
+def undo_in_copy(cfg: Config, journal: Journal, files: dict[str, Entry], backup: Path | None = None) -> tuple[dict[str, Entry], list[str], set[str]]:
+    """Undo an unfinished pass in a copy of a package folder, leaving the live tree alone.
+
+    Args:
+        cfg: Paths and repo.
+        journal: What the unfinished pass changed.
+        files: What the package folder holds.
+        backup: Where conflicting edits are saved. Without it they are not kept: a preview.
+
+    Returns:
+        The files without the pass, and what ``undo`` returns.
+    """
+    with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
+        copy = Path(folder, "live")
+        _write_package(copy, files)
+        notes, removed = undo(cfg, journal, backup or Path(folder, "backup"), copy)
+        return _package_files(copy / PACKAGE), notes, removed
 
 
 # --- links from ~ ---
@@ -734,17 +759,16 @@ def install(
         if not {SELF.removeprefix(f"{PACKAGE}/"), TIMER.removeprefix(f"{PACKAGE}/")} <= tree(cfg, first.applied).keys():
             raise ApplyError(f"the apply job itself is not on an approved commit yet ({first.why or 'merge its pull request first'})")
     local = _package_files(source / PACKAGE)
-    if journal is not None and journal.files:
-        # What an install that stopped part way wrote is not an edit of yours. Undone in a
-        # copy: until you confirm, nothing live may change.
-        with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
-            _write_package(Path(folder), local)
-            undone, removed = undo(cfg, journal, cfg.backup(), Path(folder))
-            local = _package_files(Path(folder, PACKAGE))
+    found = local
+    if journal is not None:
+        # What an install that stopped part way wrote is not an edit of yours.
+        local, _, _ = undo_in_copy(cfg, journal, found)
     subject = _printable(_git(cfg, "log", "-1", "--format=%s", base).decode(errors="replace").strip())
     edits = describe_edits(tree(cfg, base), local) or "\nNo local edits.\n"
     if not confirm(f"{edits}\nStarting point: {base[:12]} ({subject}), with the local edits above."):
         raise ApplyError("not confirmed, so nothing was changed")
+    if journal is not None:  # Again, from the same files, now saving the edits that conflict.
+        _, undone, removed = undo_in_copy(cfg, journal, found, cfg.backup())
     # Built where agents cannot write, so nothing can be slipped in before it goes live.
     with tempfile.TemporaryDirectory(dir=cfg.base) as folder:
         staged = Path(folder, "live")
