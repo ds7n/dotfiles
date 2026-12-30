@@ -2,9 +2,13 @@
 """Stop check: once a brief is approved, an agent may stop only for an agreed reason.
 
 Runs as a Claude Code hook on ``Stop`` and on ``PreToolUse`` for ``AskUserQuestion``.
-A session is armed by a line ``BRIEF APPROVED: <slug>`` in the agent's own message and
-disarmed by ``BRIEF CLOSED: <slug>`` with the same slug (see ~/.claude/brief.md). Before approval the check
-does nothing: stopping to talk is what design is for.
+A session is armed when the agent runs ``echo "BRIEF APPROVED: <slug>"`` and disarmed by
+``BRIEF CLOSED: <slug>`` with the same slug (see ~/.claude/brief.md). Before approval the
+check does nothing: stopping to talk is what design is for.
+
+The marker is a command because Claude Code may store the text an agent writes between
+tool calls only as a summary, so a marker written there is lost. Commands and final
+messages are stored word for word; a marker line in stored text counts too.
 
 Armed, the final message must carry a line ``Stop: <reason>`` with a reason from REASONS,
 and a ``done`` or ``answer`` message must not hand the user a step.
@@ -44,6 +48,7 @@ REASONS = {
 NO_HANDOFF = frozenset({"done", "answer"})
 
 _MARKER = re.compile(r"^\s*BRIEF (APPROVED|CLOSED): *(\S.*?)\s*$", re.MULTILINE)
+_MARKER_COMMAND = re.compile(r"""echo (["'])(BRIEF (?:APPROVED|CLOSED): *[\w.-]+)\1""")
 _STOP = re.compile(r"^\s*Stop: *([a-z-]+)", re.MULTILINE)
 _HANDOFF = re.compile(
     r"\bnext steps?\b\W{0,4}:"
@@ -86,8 +91,24 @@ def assistant_texts(lines: Iterable[str]) -> Iterator[str]:
             continue
         content = (row.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else []:
-            if isinstance(block, dict) and block.get("type") == "text":
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
                 yield str(block.get("text", ""))
+            elif block.get("type") == "tool_use" and (marker := _command_marker(block)):
+                yield marker
+
+
+def _command_marker(block: dict[str, Any]) -> str | None:
+    """Return the marker a tool call records, or None.
+
+    Only a Bash command that is nothing but the echo counts, so a search or a script
+    that mentions the marker does not arm the session.
+    """
+    if block.get("name") != "Bash" or not isinstance(block.get("input"), dict):
+        return None
+    found = _MARKER_COMMAND.fullmatch(str(block["input"].get("command", "")).strip())
+    return found[2] if found else None
 
 
 def armed_brief(texts: Iterable[str], last: str) -> str | None:

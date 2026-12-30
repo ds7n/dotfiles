@@ -17,6 +17,11 @@ def row(text: str, **extra: Any) -> str:
     return json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}, **extra})
 
 
+def command(text: str, name: str = "Bash", **extra: Any) -> str:
+    block = {"type": "tool_use", "id": "t1", "name": name, "input": {"command": text}}
+    return json.dumps({"type": "assistant", "message": {"content": [block]}, **extra})
+
+
 class StopCheck(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = Path(tempfile.mkdtemp())
@@ -76,6 +81,38 @@ class StopCheck(unittest.TestCase):
         user = json.dumps({"type": "user", "message": {"content": APPROVED}})
         inline = row("Write `BRIEF APPROVED: x` when the user agrees.")
         self.assertIsNone(self.run_hook("Shall I?", row(APPROVED, isSidechain=True), user, inline))
+        self.assertEqual(self.logged(), [])
+
+    # The marker as a command: the only form that survives when work starts right away.
+    def test_marker_command_arms_and_disarms(self) -> None:
+        for quote in ('"', "'"):
+            approve = command(f"echo {quote}BRIEF APPROVED: export-csv{quote}")
+            self.assertIsNotNone(self.run_hook("The PR is open.", approve), quote)
+            self.assertEqual([(r["why"], r["brief"]) for r in self.logged()][-1], ("no-reason", "export-csv"))
+        count = len(self.logged())
+        self.assertIsNone(self.run_hook("The PR is open.", approve, command('echo "BRIEF CLOSED: export-csv"')))
+        self.assertEqual(len(self.logged()), count)
+
+    def test_a_close_command_for_another_brief_does_not_disarm(self) -> None:
+        approve, other = command('echo "BRIEF APPROVED: a"'), command('echo "BRIEF CLOSED: b"')
+        self.assertIsNotNone(self.run_hook("The PR is open.", approve, other))
+        self.assertEqual([(r["why"], r["brief"]) for r in self.logged()], [("no-reason", "a")])
+
+    def test_only_the_bare_command_from_the_main_agent_arms(self) -> None:
+        marker = 'echo "BRIEF APPROVED: x"'
+        for text in (
+            "grep 'BRIEF APPROVED: x' log",
+            f"{marker} >> notes.md",
+            f"cd /tmp && {marker}",
+            f"{marker}\nrm notes",
+            'echo "BRIEF APPROVED: <slug>"',
+            'echo "BRIEF APPROVED: $(id)"',
+            'echo "BRIEF APPROVED: "',
+            "echo \"BRIEF APPROVED: x'",
+        ):
+            self.assertIsNone(self.run_hook("Shall I?", command(text)), text)
+        self.assertIsNone(self.run_hook("Shall I?", command(marker, isSidechain=True)))
+        self.assertIsNone(self.run_hook("Shall I?", command(marker, name="Write")))
         self.assertEqual(self.logged(), [])
 
     # Armed: a reason is required.
