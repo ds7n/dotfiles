@@ -633,6 +633,31 @@ def _set_aside(cfg: Config, path: Path, backup: Path, journal: Journal | None = 
     return f"~/{path.relative_to(cfg.home)}: moved to {saved}"
 
 
+def _path_inside(link: Path, root: Path) -> str | None:
+    """Return the path below ``root`` that a link names, or None if it does not lead there.
+
+    The way to ``root`` is followed on disk. From there on it is only text: a link inside
+    ``root`` can neither hide that the way goes through it nor make another place count as it.
+    Nor is a link followed that the way ends at.
+    """
+    root = Path(os.path.realpath(root.parent)) / root.name
+    here = Path(os.path.realpath(link.parent))
+    todo = list(reversed(Path(os.readlink(link)).parts))
+    followed = 0
+    while todo:
+        part = todo.pop()
+        here = here.parent if part == ".." else here / part  # An absolute part replaces it.
+        if here == root:
+            return os.path.normpath(Path(*reversed(todo)))
+        if todo and here.is_symlink():
+            followed += 1
+            if followed > 40:  # What Linux allows; it is a loop.
+                return None
+            todo += reversed(Path(os.readlink(here)).parts)
+            here = here.parent
+    return None
+
+
 def link_home(cfg: Config, backup: Path, journal: Journal, checkout: Path | None = None) -> list[str]:
     """Link every live file into ~. Anything else in the way is moved to the backup folder.
 
@@ -653,7 +678,7 @@ def link_home(cfg: Config, backup: Path, journal: Journal, checkout: Path | None
             points_to = Path(os.path.normpath(target.parent / os.readlink(target)))
             if points_to == source:
                 continue
-            if checkout is None or points_to != checkout / PACKAGE / rel:
+            if checkout is None or _path_inside(target, checkout / PACKAGE) != rel:
                 notes.append(_set_aside(cfg, target, backup, journal))
         elif target.is_dir() and not any(target.iterdir()):
             target.rmdir()
@@ -676,11 +701,6 @@ def unlink_removed(cfg: Config, removed: set[str]) -> None:
             target.unlink()
 
 
-def _real_place(path: Path) -> Path:
-    """Return a path with every link in its parents followed, but not one at the path itself."""
-    return Path(os.path.realpath(path.parent)) / path.name
-
-
 def unlink_checkout(cfg: Config, checkout: Path, applied: str, backup: Path, journal: Journal) -> list[str]:
     """Remove links in ~ that still lead into the checkout, for files that are not live.
 
@@ -697,7 +717,7 @@ def unlink_checkout(cfg: Config, checkout: Path, applied: str, backup: Path, jou
     notes = []
     for rel in sorted(rels):
         target = cfg.home / rel
-        if not target.is_symlink() or _real_place(_real_place(target).parent / os.readlink(target)) != _real_place(root / rel):
+        if not target.is_symlink() or _path_inside(target, root) != rel:
             continue
         linked = _blocked(cfg.home, rel)
         if linked is not None:

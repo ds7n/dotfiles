@@ -1049,6 +1049,71 @@ class ApplyMerged(unittest.TestCase):
                 self.assertEqual(os.readlink(self.dir / "outside/f"), text)
                 (self.cfg.base / "state.json").unlink()
 
+    def test_a_link_inside_the_checkout_does_not_make_another_place_count_as_it(self) -> None:
+        for linked_home in (False, True):
+            with self.subTest(linked_home=linked_home):
+                self.setUp()
+                self.commit({"d/f": "x"})
+                self.commit({"d/f": None})
+                self.half_installed()
+                elsewhere = self.dir / "elsewhere"
+                elsewhere.mkdir()
+                (elsewhere / "f").write_text("unrelated\n")
+                (self.checkout / "home/d").symlink_to(elsewhere)
+                folder = self.dir / "folder" if linked_home else self.home / "d"
+                folder.mkdir()
+                (folder / "f").symlink_to(elsewhere / "f")
+                if linked_home:
+                    (self.home / "d").symlink_to(folder)
+                self.install()
+                self.assertEqual((self.home / "d").is_symlink(), linked_home)
+                self.assertEqual(os.readlink(self.home / "d/f"), str(elsewhere / "f"))
+
+    def test_install_backs_up_a_link_that_does_not_really_lead_to_the_checkout(self) -> None:
+        # As text, the first names the checkout and the second does not. On disk it is reversed.
+        for text, way, ours in (("way/../../checkout/home/.tmux.conf", "a/b/c", False), ("way/../checkout/home/.tmux.conf", "a", True)):
+            with self.subTest(text=text):
+                self.setUp()
+                (self.dir / way).mkdir(parents=True)
+                (self.home / "way").symlink_to(self.dir / way)
+                (self.home / ".tmux.conf").unlink()
+                (self.home / ".tmux.conf").symlink_to(text)
+                notes = self.install().notes
+                self.assertEqual(os.readlink(self.home / ".tmux.conf"), str(self.live / ".tmux.conf"))
+                self.assertEqual(len(notes), 0 if ours else 1)
+                if not ours:
+                    self.assertEqual(os.readlink(notes[0].removeprefix("~/.tmux.conf: moved to ")), text)
+
+    def test_path_inside(self) -> None:
+        root, out = self.dir / "c/home", self.dir / "o"
+        for folder in (root / "real", out, self.dir / "h/sub"):
+            folder.mkdir(parents=True)
+        (root / "planted").symlink_to(out)
+        (out / "to-c").symlink_to("../c")
+        (out / "loop").symlink_to("loop")
+        (out / "last").symlink_to(root / "f")
+        (self.dir / "h/up").symlink_to(self.dir / "o")
+        link = self.dir / "h/sub/link"
+        cases = {
+            str(root / "f"): "f",
+            str(root / "real/../f"): "f",
+            str(root / "planted/f"): "planted/f",  # Through the checkout, wherever that leads.
+            "../../c/home/f": "f",
+            "../up/to-c/home/f": "f",
+            str(root): ".",
+            str(root / "../other"): "../other",
+            str(out / "f"): None,
+            str(out / "last"): None,
+            str(out / "loop/f"): None,
+            str(self.dir / "c/homes/f"): None,
+            "f": None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                link.unlink(missing_ok=True)
+                link.symlink_to(text)
+                self.assertEqual(am._path_inside(link, root), expected)
+
     def test_install_leaves_a_linked_folder_that_only_seems_to_lead_to_the_checkout(self) -> None:
         self.commit({"d/f": "x"})
         base = self.commit({"d/f": None})
