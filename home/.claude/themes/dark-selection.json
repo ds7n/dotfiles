@@ -1,0 +1,13 @@
+{
+  "name": "Dark (readable selection)",
+  "base": "dark-ansi",
+  "overrides": {
+    "selectionBg": "#4a4a4a",
+    "claude": "#ff9e64",
+    "claudeShimmer": "#ffb896",
+    "clawd_body": "#ff9e64",
+    "fastMode": "#ff9e64",
+    "fastModeShimmer": "#ffb896",
+    "briefLabelClaude": "#ff9e64"
+  }
+}
