@@ -258,10 +258,11 @@ def _read(name: Path | str, folder: int | None = None) -> Entry | None:
         if stat.S_ISREG(info.st_mode):
             raise
         return None
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        return None
     with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None
         perm = info.st_mode & 0o755  # Only the owner ever gets to write.
         return Entry("100755" if perm & 0o100 else "100644", handle.read(), perm)
 
@@ -299,6 +300,18 @@ def _write(path: Path, entry: Entry, temp: Path) -> None:
     (temp / TEMP).unlink(missing_ok=True)
     _create(temp / TEMP, entry)
     (temp / TEMP).replace(path)
+
+
+def _flush(*folders: Path) -> None:
+    """Write out the disks these folders are on, and no other (a dead network disk would hang)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    for folder in folders:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if libc.syncfs(fd):
+                raise OSError(ctypes.get_errno(), "could not write out the disk", str(folder))
+        finally:
+            os.close(fd)
 
 
 def _exchange(first: str, second: str, folder: int) -> None:
@@ -554,9 +567,11 @@ class _Pass:
                 continue
             for rel, entry in _files(folder).items():
                 mine = self.local.get(rel)
-                if entry.digest == left.get(rel) or entry == mine:
+                if entry.digest == left.get(rel):
                     continue
-                if (mine.digest if mine else None) == left.get(rel):
+                if entry == mine:
+                    pass  # Taken in by a pass that was stopped before it could note so.
+                elif (mine.digest if mine else None) == left.get(rel):
                     try:
                         self.take(rel, entry)
                         self.tell(f"{rel}: took in an edit made during an update")
@@ -584,7 +599,7 @@ class _Pass:
         if self.version:
             versions[self.version] = {"sha": self.applied, "left": {rel: entry.digest for rel, entry in self.local.items()}}
         self.save()
-        os.sync()  # After a power cut the switch must not be there without the files.
+        _flush(cfg.live, cfg.base)  # After a power cut the switch must not be there without the files.
         spare = cfg.live / ".next"
         spare.symlink_to(f"versions/{name}")
         if self.version == BEFORE:

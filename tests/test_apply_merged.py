@@ -551,13 +551,13 @@ class ApplyMerged(unittest.TestCase):
 
     def edit_during_switch(self, rel: str, text: str) -> None:
         """Run a pass in which the user saves a file after it was read and before the switch."""
-        real = os.sync
+        real = am._flush
 
-        def late() -> None:
+        def late(*folders: Path) -> None:
             (self.home / rel).write_text(text)
-            real()
+            real(*folders)
 
-        with mock.patch.object(am.os, "sync", side_effect=late):
+        with mock.patch.object(am, "_flush", side_effect=late):
             self.run_pass()
 
     def test_edit_made_during_the_switch_is_taken_in(self) -> None:
@@ -643,16 +643,23 @@ class ApplyMerged(unittest.TestCase):
         self.install()
         self.commit({".claude/themes/t.json": None})
         self.commit({".claude/themes": "now a file\n"})
-        real = os.sync
+        real = am._flush
 
-        def late() -> None:
+        def late(*folders: Path) -> None:
             (self.live / ".claude/themes/new.json").write_text("just now")
-            real()
+            real(*folders)
 
-        with mock.patch.object(am.os, "sync", side_effect=late):
+        with mock.patch.object(am, "_flush", side_effect=late):
             self.run_pass()
         self.run_pass()
         self.assertEqual((self.read(".claude/themes"), self.saved()), ("now a file\n", {".claude/themes/new.json": "just now"}))
+
+    def test_folder_planted_at_the_temporary_name_does_not_stop_updates(self) -> None:
+        self.install()
+        (self.home / am.TEMP).mkdir()
+        self.commit({".tmux.conf": "new\n"})
+        self.assertEqual(self.run_pass().applied, self.git("rev-parse", "HEAD"))
+        self.assertEqual(self.read(".tmux.conf"), "new\n")
 
     # Links
     def test_pipe_in_the_way_is_renamed(self) -> None:
