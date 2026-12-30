@@ -64,7 +64,7 @@ KEEP_NOTES = 20
 BEFORE = "before-switch"  # The plain folder that was live before there were versions.
 ASIDE = ".before-dotfiles"
 GAP_WAIT = 60  # Seconds one pass waits for a moment without a sandboxed command.
-MAX_POSTPONED = 30 * 60  # Seconds after which an update goes live without such a moment.
+MAX_POSTPONED = 30 * 60  # Seconds after which the next pass puts an update live without such a moment.
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -475,17 +475,18 @@ def _is_sandbox_running(proc: Path = Path("/proc")) -> bool:
     return False
 
 
-def _wait_for_gap() -> bool:
+def _wait_for_gap(seconds: float) -> bool:
     """Wait for a moment without a sandboxed command. Returns whether there was one."""
-    quiet = False
-    for look in range(GAP_WAIT):
-        if look:
-            time.sleep(1)
+    quiet, until = False, time.monotonic() + seconds
+    while True:
         # Twice in a row, because a sandbox looks at the links shortly before it starts.
         before, quiet = quiet, not _is_sandbox_running()
         if before and quiet:
             return True
-    return False
+        left = until - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(1, left))
 
 
 def _check_place(cfg: Config, *, create: bool = False) -> None:
@@ -505,11 +506,16 @@ def _is_reserved(rel: str) -> bool:
 
 
 class _Pass:
-    """One pass over the live version. ``state`` is saved before each step that relies on it."""
+    """One pass over the live version. ``state`` is saved before each step that relies on it.
 
-    def __init__(self, cfg: Config, state: dict[str, Any]) -> None:
+    A dry one is only for ``would_switch``: it moves and saves nothing of the user's.
+    """
+
+    def __init__(self, cfg: Config, state: dict[str, Any], *, dry: bool = False) -> None:
         self.cfg = cfg
         self.state = state
+        self.dry = dry
+        self.untaken: list[tuple[str, dict[str, Any], Files]] = []  # What a dry pass left in ~.
         self.notes: list[str] = []
         self.version = self._current()
         known = self.state.setdefault("versions", {}).get(self.version, {})
@@ -529,6 +535,8 @@ class _Pass:
 
     def keep(self, rel: str, entry: Entry, why: str) -> None:
         """Save a copy of an edit that is not going live. The same copy is saved only once."""
+        if self.dry:
+            return
         # A folder for each name and content, so no save can meet another one on its way.
         mark = hashlib.sha256(os.fsencode(rel) + b"\0" + entry.mark.encode()).hexdigest()
         saved = _write(self.cfg, f"backup/{mark[:16]}/{rel}", entry)
@@ -597,6 +605,7 @@ class _Pass:
         Many editors save by replacing the file, which turns the link into a regular file.
         """
         left: dict[str, str | None] = {}
+        found: Files = {}
         live = self.state["versions"].get(self.version, {})
         # Saved before the last switch, it is an edit of the version from before. Unknown after a kill: then all may be.
         early = set(live.get("merged", [])) & set(live.get("early", live.get("merged", [])))
@@ -606,13 +615,16 @@ class _Pass:
                 continue
             try:
                 with _parent(self.cfg.home, rel) as (folder, name):
-                    if _kind(name, folder) == stat.S_IFREG and _read(name, folder):
+                    if _kind(name, folder) == stat.S_IFREG and (edit := _read(name, folder)):
+                        found[rel] = edit
                         left[rel] = (rel in early and before.get(rel)) or mine.mark
             except (BlockedError, FileNotFoundError):
                 continue
             except OSError as error:
                 self.notes.append(f"{rel}: could not take in your edit: {error}")
-        if left:
+        if left and self.dry:
+            self.untaken.append(("~", {"taken": True, "base": self._replaced(), "left": left}, found))
+        elif left:
             self._take_out(left, swap=True)
 
     def late_changes(self, old: Files) -> tuple[Files, list[tuple[str, str, str | None]]]:
@@ -621,16 +633,17 @@ class _Pass:
         Returns:
             The live files with those changes, and what was looked at: version, name and mark.
         """
-        mine, took = dict(self.local), []
+        mine, took, places = dict(self.local), [], []
         for version, info in self.state["versions"].items():
-            left, folder = info.get("left"), self.cfg.versions / version
-            if version == self.version or left is None or not folder.is_dir():
+            folder = self.cfg.versions / version
+            if version == self.version or info.get("left") is None or not folder.is_dir():
                 continue
             try:
-                now, taken = _files(folder), info.get("taken", False)
+                places.append((version, info, _files(folder)))
             except OSError as error:  # It is not the live one, so it must not stop updates.
                 self.notes.append(f"versions/{version}: not looked at: {error}")
-                continue
+        for version, info, now in [*places, *self.untaken]:
+            left, taken = info["left"], info.get("taken", False)
             if taken:
                 ours = {rel: Entry("120000", os.fsencode(self.cfg.root / rel)) for rel in left}
                 now = {rel: entry for rel, entry in now.items() if rel in left and entry != ours[rel] and not entry.is_placeholder}
@@ -739,17 +752,31 @@ class _Pass:
                 self.notes.append(f"~/{rel}: not linked: {error}")
         self.state |= {"links": sorted(self.linked | linked & wanted), "linking": sorted(stale)}
 
-    def may_switch(self) -> bool:
-        """Whether an update may go live now, though a sandboxed command is running.
+    def gather(self, old: Files, new: Files) -> tuple[Combined, list[tuple[str, str, str | None]]]:
+        """Combine the live files, every outside change and an update from ``old`` to ``new``."""
+        # A machine from before links were recorded has them all.
+        self.state.setdefault("links", sorted(rel for rel in old.keys() | self.local.keys() if not _is_reserved(rel)))
+        self.adopt_replaced_links()
+        mine, took = self.late_changes(old)
+        return combine(self.cfg, old, new, mine), took
 
-        Not at first, but an agent that is always busy must not stop updates for good.
+    def needs_switch(self, files: Files) -> bool:
+        """Whether the live version is not exactly these files."""
+        live = {rel: entry.mark for rel, entry in self.local.items()}
+        return self.version in (None, BEFORE) or {rel: entry.mark for rel, entry in files.items()} != live
+
+    def is_time(self) -> bool:
+        """Wait for a gap between sandboxed commands. Returns whether an update may go live now.
+
+        Without a gap it may not at first, but an agent that is always busy must not stop
+        updates for good.
         """
         since = self.state.setdefault("postponed", time.time())
-        return not 0 <= time.time() - since < MAX_POSTPONED
-
-    def has_replaced_links(self) -> bool:
-        """Whether an edit was saved over a link in ~, so that taking it in needs a switch."""
-        return any(self._is_saved_over(rel) for rel in self.state.get("links", []))
+        self.save()  # First, so that a pass that is stopped while it waits counts too.
+        waited = time.time() - since
+        if not 0 <= waited < MAX_POSTPONED:
+            return True
+        return _wait_for_gap(min(GAP_WAIT, MAX_POSTPONED - waited)) or time.time() - since >= MAX_POSTPONED
 
     def _is_saved_over(self, rel: str) -> bool:
         """Whether a regular file is where a link was."""
@@ -862,27 +889,26 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bo
     if work.version is None and not installing:
         raise ApplyError(f"{cfg.root} is gone: run the install command to set it up again")
     out = last_approved(cfg, work.applied, fetch(cfg), approve, set(work.state.get("accepted", [])))
-    if not installing and (out.applied != work.applied or work.has_replaced_links()):
-        quiet = _wait_for_gap()
-        work = _Pass(cfg, _load_state(cfg))  # The user may have edited something in the meantime.
-        if out.applied != work.applied and not quiet and not work.may_switch():
-            work.notes.append(f"{out.applied[:12]}: goes live once no sandboxed command is running, or after {MAX_POSTPONED // 60} minutes")
-            out.applied = work.applied  # Local edits are still taken in: they have to work at once.
-    if out.applied != work.applied:
-        work.state.pop("postponed", None)
     old = tree(cfg, work.applied) if work.version else {}
     new = old if work.version and out.applied == work.applied else tree(cfg, out.applied)
-    # A machine from before links were recorded has them all.
-    work.state.setdefault("links", sorted(rel for rel in old.keys() | work.local.keys() if not _is_reserved(rel)))
-    work.adopt_replaced_links()
-    mine, took = work.late_changes(old)
-    result = combine(cfg, old, new, mine)
+    postponed = None
+    trial = _Pass(cfg, _load_state(cfg, installing=installing), dry=True)
+    if not installing and trial.needs_switch(trial.gather(old, new)[0].files):
+        if new == old:  # Only local edits, which have to work soon whatever is running.
+            _wait_for_gap(GAP_WAIT)
+        elif not work.is_time():
+            postponed, out.applied, new = out.applied, work.applied, old
+        work = _Pass(cfg, _load_state(cfg))  # The user may have edited something in the meantime.
+    if postponed:
+        work.notes.append(f"{postponed[:12]}: goes live once no sandboxed command is running, or after about {MAX_POSTPONED // 60} minutes")
+    else:
+        work.state.pop("postponed", None)
+    result, took = work.gather(old, new)
     for note in result.notes:
         work.tell(note)
     for rel, entry in result.lost.items():
         work.keep(rel, entry, "your local version conflicted with a merge")
-    live = {rel: entry.mark for rel, entry in work.local.items()}
-    if {rel: entry.mark for rel, entry in result.files.items()} != live or work.version in (None, BEFORE):
+    if work.needs_switch(result.files):
         work.switch(result.files, out.applied, sorted(rel for rel in old.keys() | new.keys() if old.get(rel) != new.get(rel)), took)
     else:
         work.state["versions"].setdefault(work.version, {}).update(sha=out.applied, replaces=None, took=took)
