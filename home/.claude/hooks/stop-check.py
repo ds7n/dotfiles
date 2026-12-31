@@ -79,25 +79,38 @@ class Verdict:
     message: str = ""
 
 
-def assistant_texts(lines: Iterable[str]) -> Iterator[str]:
-    """Yield the main agent's message texts from transcript lines, oldest first."""
+def earlier_texts(lines: Iterable[str], last: str) -> list[str]:
+    """Return the main agent's messages and markers before its final message, oldest first.
+
+    The transcript may or may not hold the final message yet. If it does, nothing follows it
+    there, so the same words before a command or a reply by the user are an earlier message.
+    """
+    texts: list[str] = []
+    final = False  # Whether the newest text is the final message, as far as read.
     for line in lines:
-        if '"assistant"' not in line:
+        if '"assistant"' not in line and '"user"' not in line:
             continue
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain"):
+        if not isinstance(row, dict) or row.get("type") not in ("assistant", "user") or row.get("isSidechain"):
+            continue
+        final = False
+        if row["type"] == "user":
             continue
         content = (row.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "text":
-                yield str(block.get("text", ""))
-            elif block.get("type") == "tool_use" and (marker := _command_marker(block)):
-                yield marker
+                texts.append(str(block.get("text", "")))
+                final = texts[-1].strip() == last.strip()
+            elif block.get("type") == "tool_use":
+                final = False
+                if marker := _command_marker(block):
+                    texts.append(marker)
+    return texts[:-1] if final else texts
 
 
 def _command_marker(block: dict[str, Any]) -> str | None:
@@ -116,15 +129,12 @@ def armed_brief(texts: Iterable[str], last: str) -> str | None:
     """Return the latest approved brief that is still open, or None.
 
     Args:
-        texts: Earlier messages, oldest first. They may or may not include ``last``.
+        texts: Earlier messages, oldest first, without ``last``.
         last: The final message. A brief closed in it still counts as open for this
             stop, so closing a brief does not skip the check on its own debrief.
     """
-    earlier = list(texts)
-    if earlier and earlier[-1].strip() == last.strip():
-        earlier.pop()  # Only this one is ``last``: the same words before it closed a brief for real.
     briefs: list[str] = []  # Still open, latest approval last.
-    for text in earlier:
+    for text in texts:
         for kind, name in _MARKER.findall(text):
             if name in briefs:
                 briefs.remove(name)
@@ -226,7 +236,7 @@ def run_hook(event: dict[str, Any], mode: str) -> dict[str, Any] | None:
     transcript = event.get("transcript_path") or ""
     last = str(event.get("last_assistant_message") or "")
     asking = event.get("hook_event_name") == "PreToolUse"
-    texts = assistant_texts(_read_lines(transcript)) if transcript and Path(transcript).is_file() else iter(())
+    texts = earlier_texts(_read_lines(transcript), last) if transcript and Path(transcript).is_file() else []
     brief = armed_brief(texts, last)
     if brief is None:
         return None

@@ -73,17 +73,33 @@ class StopCheck(unittest.TestCase):
         self.assertEqual(self.logged(), [])
 
     def test_repeating_a_closing_message_does_not_reopen_its_brief(self) -> None:
-        both, close_b = ("BRIEF APPROVED: a", "BRIEF APPROVED: b"), "BRIEF CLOSED: b"
-        # The transcript may or may not hold the final message already.
-        for written in ((), (close_b,)):
-            with self.subTest(written=written):
-                count = len(self.logged())
-                every = (*both, close_b, "BRIEF CLOSED: a", *written)
-                self.assertIsNone(self.run_hook(close_b, *map(row, every)))
-                self.assertEqual(len(self.logged()), count)
-                others = (*both, close_b, "BRIEF APPROVED: c", "BRIEF CLOSED: c", *written)
-                self.assertIsNotNone(self.run_hook(close_b, *map(row, others)))
-                self.assertEqual(self.logged()[-1]["brief"], "a")
+        close, reply = "BRIEF CLOSED: b", json.dumps({"type": "user", "message": {"content": "ok"}})
+        approve_a, approve_b = command('echo "BRIEF APPROVED: a"'), command('echo "BRIEF APPROVED: b"')
+        said, ran = json.loads(row(close)), json.loads(command("ls"))
+        said["message"]["content"] += ran["message"]["content"]
+        # How b was closed for real, before a final message with the same words.
+        for closed in (
+            (command(f'echo "{close}"'),),
+            (row(close), reply),
+            (row(close), command("ls")),
+            (json.dumps(said),),
+            (row(close), row("More.")),
+        ):
+            # The transcript may or may not hold the final message already.
+            for written in ((), (row(close),)):
+                with self.subTest(closed=closed, written=written):
+                    count = len(self.logged())
+                    self.assertIsNone(self.run_hook(close, approve_b, *closed, *written))
+                    self.assertEqual(len(self.logged()), count)
+                    self.assertIsNotNone(self.run_hook(close, approve_a, approve_b, *closed, *written))
+                    self.assertEqual(self.logged()[-1]["brief"], "a")
+
+    def test_a_closing_message_is_checked_whatever_a_subagent_wrote_after_it(self) -> None:
+        close = "Paused.\nBRIEF CLOSED: export-csv"
+        for after in ((), (row("Done.", isSidechain=True),), (json.dumps({"type": "system", "content": "assistant user"}),)):
+            with self.subTest(after=after):
+                self.assertIsNotNone(self.run_hook(close, row(APPROVED), row(close), *after))
+                self.assertEqual(self.logged()[-1]["brief"], "export-csv")
 
     def test_approving_again_does_not_need_closing_twice(self) -> None:
         before = ("BRIEF APPROVED: a", "BRIEF APPROVED: a", "BRIEF CLOSED: a")
