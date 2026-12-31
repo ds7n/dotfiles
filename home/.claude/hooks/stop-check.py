@@ -120,10 +120,11 @@ def armed_brief(texts: Iterable[str], last: str) -> str | None:
         last: The final message. A brief closed in it still counts as open for this
             stop, so closing a brief does not skip the check on its own debrief.
     """
+    earlier = list(texts)
+    if earlier and earlier[-1].strip() == last.strip():
+        earlier.pop()  # Only this one is ``last``: the same words before it closed a brief for real.
     briefs: list[str] = []  # Still open, latest approval last.
-    for text in texts:
-        if text.strip() == last.strip():
-            continue
+    for text in earlier:
         for kind, name in _MARKER.findall(text):
             if name in briefs:
                 briefs.remove(name)

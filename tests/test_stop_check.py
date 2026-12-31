@@ -72,6 +72,19 @@ class StopCheck(unittest.TestCase):
         self.assertIsNone(self.run_hook("Paused.", *map(row, before)))
         self.assertEqual(self.logged(), [])
 
+    def test_repeating_a_closing_message_does_not_reopen_its_brief(self) -> None:
+        both, close_b = ("BRIEF APPROVED: a", "BRIEF APPROVED: b"), "BRIEF CLOSED: b"
+        # The transcript may or may not hold the final message already.
+        for written in ((), (close_b,)):
+            with self.subTest(written=written):
+                count = len(self.logged())
+                every = (*both, close_b, "BRIEF CLOSED: a", *written)
+                self.assertIsNone(self.run_hook(close_b, *map(row, every)))
+                self.assertEqual(len(self.logged()), count)
+                others = (*both, close_b, "BRIEF APPROVED: c", "BRIEF CLOSED: c", *written)
+                self.assertIsNotNone(self.run_hook(close_b, *map(row, others)))
+                self.assertEqual(self.logged()[-1]["brief"], "a")
+
     def test_approving_again_does_not_need_closing_twice(self) -> None:
         before = ("BRIEF APPROVED: a", "BRIEF APPROVED: a", "BRIEF CLOSED: a")
         self.assertIsNone(self.run_hook("Paused.", *map(row, before)))
