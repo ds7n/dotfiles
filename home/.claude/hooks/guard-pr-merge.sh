@@ -3,9 +3,10 @@
 #
 # 1. Refuse `git push` to the default branch: work reaches main only through a reviewed PR.
 # 2. Refuse `gh pr merge` unless the pr-reviewer GitHub App's check run on the PR's
-#    CURRENT head commit concluded `success`, that run is not a pass the user must merge
-#    (title HUMAN_TITLE), and the PR has no `needs-human` label. The title check holds
-#    even if the label was removed: only the reviewer app can write its check runs.
+#    CURRENT head commit is its newest and concluded `success`, and that run is not a pass
+#    the user must merge (title HUMAN_TITLE). A PR labelled `needs-human` also needs the
+#    title APPROVED_TITLE: the reviewer gives it once the user approved exactly that commit.
+#    Titles can be trusted, labels cannot: only the reviewer app can write its check runs.
 # 3. Refuse merges that bypass (1)/(2): `gh pr merge --auto` (merges later, unchecked) and
 #    `gh api` calls to a pull request's merge endpoint.
 #
@@ -24,6 +25,9 @@ CONFIG="${HOME}/.ssh/pr-reviewer/config.toml"
 CHECK_NAME="pr-reviewer"
 # The reviewer's title for a pass the user must merge (pr-reviewer render.HUMAN_MERGE_TITLE).
 HUMAN_TITLE="Review passed: a human must merge"
+# Its titles for a pass that waits for the user's approval, and for one that has it.
+APPROVAL_TITLE="Review passed: waiting for the owner's approval"
+APPROVED_TITLE="Review passed and approved by the owner"
 
 block() {
   {
@@ -112,24 +116,27 @@ check_merge() {
   labels=$(jq -r '[.labels[].name] | join(",")' <<<"${pr}")
   nwo=$(sed -E 's#^https://github.com/([^/]+/[^/]+)/pull/.*#\1#' <<<"${url}")
   [[ "${sha}" =~ ^[0-9a-f]{40}$ && "${nwo}" == */* ]] || block "unexpected PR data from GitHub."
-  if [[ ",${labels}," == *",needs-human,"* ]]; then
-    block "the PR is labelled 'needs-human': the user merges it."
-  fi
 
-  local runs conclusion title
+  local runs newest conclusion title
   runs=$(ghq api "repos/${nwo}/commits/${sha}/check-runs?check_name=${CHECK_NAME}&per_page=100") \
     || block "could not read check runs from GitHub."
-  conclusion=$(jq -r --argjson app "${app_id}" '
-    [.check_runs[] | select(.app.id == $app and .status == "completed")]
-    | sort_by(.completed_at) | last | .conclusion // "none"' <<<"${runs}")
-  title=$(jq -r --argjson app "${app_id}" '
-    [.check_runs[] | select(.app.id == $app and .status == "completed")]
-    | sort_by(.completed_at) | last | .output.title // ""' <<<"${runs}")
+  # The newest run, finished or not: an older pass says nothing once a new run was opened,
+  # for example because the user took an approval back.
+  newest=$(jq -c --argjson app "${app_id}" '
+    [.check_runs[] | select(.app.id == $app)] | sort_by(.id) | last // {}' <<<"${runs}")
+  conclusion=$(jq -r 'if .status == "completed" then .conclusion else .status end // "none"' <<<"${newest}")
+  title=$(jq -r '.output.title // ""' <<<"${newest}")
+  if [[ "${conclusion}" != "success" && "${title}" == "${APPROVAL_TITLE}" ]]; then
+    block "the review passed, but the user has not approved head ${sha:0:12} on GitHub yet."
+  fi
   if [[ "${conclusion}" != "success" ]]; then
     block "no passing '${CHECK_NAME}' check from the reviewer app on head ${sha:0:12} (found: ${conclusion})."
   fi
   if [[ "${title}" == "${HUMAN_TITLE}" ]]; then
     block "the review passed, but the reviewer says the user merges this PR (guard-rail or security change)."
+  fi
+  if [[ ",${labels}," == *",needs-human,"* && "${title}" != "${APPROVED_TITLE}" ]]; then
+    block "the PR is labelled 'needs-human', and the check does not say that the user approved it."
   fi
 }
 

@@ -30,10 +30,15 @@ pr() { # labels...
   local l; l=$(printf '{"name":"%s"},' "$@"); l="[${l%,}]"; [[ $# -eq 0 ]] && l="[]"
   printf '{"number":7,"headRefOid":"%s","url":"https://github.com/o/r/pull/7","labels":%s}' "$SHA" "$l" >"$T/pr.json"
 }
-runs() { # app conclusion [completed_at]
+runs() { # runs, comma-separated
   printf '{"check_runs":[%s]}' "$*" >"$T/runs.json"
 }
-run_ok() { printf '{"app":{"id":%s},"status":"completed","conclusion":"%s","completed_at":"%s","output":{"title":"%s"}}' "$1" "$2" "$3" "${4:-Review passed}"; }
+run() { # id conclusion('' = still open) [title] [app]
+  local status=completed conclusion="\"$2\""
+  [[ -n "$2" ]] || { status=in_progress; conclusion=null; }
+  printf '{"id":%s,"app":{"id":%s},"status":"%s","conclusion":%s,"output":{"title":"%s"}}' \
+    "$1" "${4:-4242}" "$status" "$conclusion" "${3:-Review passed}"
+}
 
 FAIL=0
 expect() { # want(0|2) want_substring branch cmd
@@ -62,28 +67,53 @@ expect 2 "--all" feat/x "git push --all origin"
 expect 0 "" feat/x "git push origin feat/x:feat/mainline"
 
 # Merges
-pr; runs "$(run_ok 4242 success 2026-12-27T10:00:00Z)"
-expect 0 "" feat/x "gh pr merge 7 --squash"
-expect 2 "--auto" feat/x "gh pr merge 7 --squash --auto"
-runs "$(run_ok 4242 failure 2026-12-27T10:00:00Z)"
-expect 2 "found: failure" feat/x "gh pr merge 7 --squash"
-runs "$(run_ok 999 success 2026-12-27T10:00:00Z)"
-expect 2 "found: none" feat/x "gh pr merge 7 --squash"
-runs "$(run_ok 4242 failure 2026-12-27T09:00:00Z),$(run_ok 4242 success 2026-12-27T10:00:00Z)"
-expect 0 "" feat/x "gh pr merge 7 --squash"
-runs "$(run_ok 4242 success 2026-12-27T09:00:00Z),$(run_ok 4242 failure 2026-12-27T10:00:00Z)"
-expect 2 "found: failure" feat/x "gh pr merge 7 --squash"
-runs '{"app":{"id":4242},"status":"in_progress","conclusion":null,"completed_at":null}'
-expect 2 "found: none" feat/x "gh pr merge 7 --squash"
-pr needs-human; runs "$(run_ok 4242 success 2026-12-27T10:00:00Z)"
-expect 2 "needs-human" feat/x "gh pr merge 7 --squash"
-pr other; expect 0 "" feat/x "gh pr merge 7 --squash -R o/r"
-# A pass the user must merge: refused by its title even with the label removed.
-pr; runs "$(run_ok 4242 success 2026-12-27T10:00:00Z 'Review passed: a human must merge')"
-expect 2 "the user merges this PR" feat/x "gh pr merge 7 --squash"
-# Only the newest run's title counts: a later plain pass on the same head merges.
-runs "$(run_ok 4242 success 2026-12-27T09:00:00Z 'Review passed: a human must merge'),$(run_ok 4242 success 2026-12-27T10:00:00Z)"
-expect 0 "" feat/x "gh pr merge 7 --squash"
+APPROVED="Review passed and approved by the owner"
+WAITS="Review passed: waiting for the owner's approval"
+HUMAN="Review passed: a human must merge"
+M="gh pr merge 7 --squash"
+pr; runs "$(run 1 success)"
+expect 0 "" feat/x "$M"
+expect 2 "--auto" feat/x "$M --auto"
+runs "$(run 1 failure)"
+expect 2 "found: failure" feat/x "$M"
+runs "$(run 1 success "$APPROVED" 999)"
+expect 2 "found: none" feat/x "$M"
+# The newest run decides, in whatever order GitHub lists them.
+runs "$(run 1 failure),$(run 2 success)"
+expect 0 "" feat/x "$M"
+runs "$(run 2 failure),$(run 1 success)"
+expect 2 "found: failure" feat/x "$M"
+runs "$(run 1 '')"
+expect 2 "found: in_progress" feat/x "$M"
+runs "$(run 1 success),$(run 2 '')"
+expect 2 "found: in_progress" feat/x "$M"
+pr other; runs "$(run 1 success)"
+expect 0 "" feat/x "$M -R o/r"
+# A PR for the user: only their approval, as the reviewer reports it, lets an agent merge.
+pr needs-human
+expect 2 "does not say that the user approved it" feat/x "$M"
+runs "$(run 1 success "$APPROVED")"
+expect 0 "" feat/x "$M"
+expect 2 "--auto" feat/x "$M --auto"
+runs "$(run 1 success "$APPROVED" 999),$(run 2 success)"
+expect 2 "does not say that the user approved it" feat/x "$M"
+runs "$(run 1 failure "$APPROVED")"
+expect 2 "found: failure" feat/x "$M"
+runs "$(run 1 success "$APPROVED but not really")"
+expect 2 "does not say that the user approved it" feat/x "$M"
+for label in needs-human other; do # Removing the label changes nothing.
+  pr "$label"
+  runs "$(run 1 '' "$WAITS")"
+  expect 2 "the user has not approved head 0123456789ab" feat/x "$M"
+  runs "$(run 1 success "$APPROVED"),$(run 2 '' "$WAITS")"
+  expect 2 "the user has not approved head 0123456789ab" feat/x "$M"
+  runs "$(run 1 stale "$WAITS")"
+  expect 2 "the user has not approved head 0123456789ab" feat/x "$M"
+  runs "$(run 1 success "$HUMAN")"
+  expect 2 "the user merges this PR" feat/x "$M"
+  runs "$(run 1 action_required "$HUMAN")"
+  expect 2 "found: action_required" feat/x "$M"
+done
 rm "$HOME/.ssh/pr-reviewer/config.toml"
 expect 2 "not set up" feat/x "gh pr merge 7 --squash"
 expect 2 "gh api" feat/x "gh api -X PUT repos/o/r/pulls/7/merge"

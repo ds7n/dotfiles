@@ -37,7 +37,7 @@ End a turn only for one of these, naming it on a last line `Stop: <reason>`:
 | `done` | Done is met and verified |
 | `answer` | The user asked something and this answers it |
 | `release` | A full versioned release needs the go-ahead. TestFlight, PRs and merges are not releases |
-| `guard-merge` | A guard-rail or security PR needs the user's merge |
+| `guard-merge` | A guard-rail or security PR passed review and needs the user's approval on GitHub |
 | `live-risk` | A live-system change could cut off access, take the network down or lose data |
 | `limit` | The goal is out of reach or no longer worth it, or every route crosses a limit |
 | `named` | A stop the brief names |

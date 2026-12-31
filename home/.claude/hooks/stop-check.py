@@ -36,7 +36,7 @@ REASONS = {
     "done": "the brief's definition of done is met and verified",
     "answer": "the user asked something and this answers it",
     "release": "a full versioned release needs the user's go-ahead",
-    "guard-merge": "a guard-rail or security PR needs the user's merge",
+    "guard-merge": "a guard-rail or security PR passed review and needs the user's approval on GitHub",
     "live-risk": "a live change could cut off access, take the network down or lose data",
     "limit": "the goal is out of reach, or every route crosses a limit",
     "named": "a stop the brief names",

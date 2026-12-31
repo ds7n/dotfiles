@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply merged dotfiles: what the user merged on GitHub goes live here, nothing else does.
+"""Apply merged dotfiles: what the user merged or approved on GitHub goes live here, nothing else does.
 
 A systemd user timer runs this outside every agent sandbox. It keeps its own code, state
 and git data in ~/.ssh/apply-merged, which agents can neither read nor write, and never
@@ -9,7 +9,8 @@ runs git inside a checkout an agent can write (its .git/config could run code).
 dotfiles-live/versions. One pass:
   1. Fetch the default branch.
   2. Walk the new commits in order. A commit that touches a guarded file counts only if
-     GitHub says the owner merged its pull request. Stop at the first that does not.
+     GitHub says the owner merged its pull request, or approved the exact commit that
+     was merged. Stop at the first that does not.
   3. Build a new version: the last approved commit combined with the local edits. On a
      conflict the merged version wins and the edit is saved in ~/.ssh/apply-merged/backup.
   4. Switch: repoint dotfiles-live/home in one step. Before it the old version is live, after
@@ -65,6 +66,9 @@ BEFORE = "before-switch"  # The plain folder that was live before there were ver
 ASIDE = ".before-dotfiles"
 GAP_WAIT = 60  # Seconds one pass waits for a moment without a sandboxed command.
 MAX_POSTPONED = 30 * 60  # Seconds after which the next pass puts an update live without such a moment.
+ASK_AGAIN = 10 * 60  # Seconds before GitHub is asked again about a commit that was not approved.
+NO_PULL = "no merged pull request produced this commit"
+_PAGE = 100  # Reviews per answer, the most GitHub gives.
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -89,7 +93,7 @@ class Config:
         home: The home folder to link into.
         url: Clone URL of the dotfiles repo.
         repo: ``owner/name`` on GitHub.
-        owner: The login whose merges count as approval.
+        owner: The login whose merges and approvals count.
         branch: The default branch.
     """
 
@@ -203,7 +207,7 @@ def tree(cfg: Config, sha: str) -> dict[str, Entry]:
 
 
 def is_guarded(path: str) -> bool:
-    """Whether a changed path needs the owner's merge. Files outside the package never go live."""
+    """Whether a changed path needs the owner's merge or approval. Files outside the package never go live."""
     return path.startswith(f"{PACKAGE}/") and not any(fnmatch.fnmatchcase(path, glob) for glob in UNGUARDED)
 
 
@@ -216,18 +220,59 @@ def _api(cfg: Config, path: str) -> Any:
         with urllib.request.urlopen(request, timeout=20) as response:
             return json.load(response)
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
-        raise ApplyError(f"could not ask GitHub who merged: {error}") from error
+        raise ApplyError(f"could not ask GitHub who merged or approved: {error}") from error
 
 
-def merged_by_owner(cfg: Config, sha: str) -> tuple[bool, str]:
-    """Ask GitHub whether the owner merged the pull request that produced a commit."""
+def is_approved_by_owner(cfg: Config, number: int, head: str) -> bool:
+    """Whether the owner's newest decision on a pull request approves exactly the commit ``head``.
+
+    A plain review comment decides nothing. Nobody else's approval counts: the agents'
+    account has write access, so GitHub lets it approve too.
+    """
+    decisions: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        found = _api(cfg, f"/pulls/{number}/reviews?per_page={_PAGE}&page={page}")
+        decisions += [item for item in found if (item.get("user") or {}).get("login") == cfg.owner and item.get("state") != "COMMENTED"]
+        if len(found) < _PAGE:
+            break
+        page += 1
+    newest = max(decisions, key=lambda item: int(item["id"]), default={})
+    return bool(head) and newest.get("state") == "APPROVED" and newest.get("commit_id") == head
+
+
+def is_owners_choice(cfg: Config, sha: str) -> tuple[bool, str]:
+    """Ask GitHub whether the owner merged or approved the pull request that produced a commit."""
     for pull in _api(cfg, f"/commits/{sha}/pulls"):
         if pull.get("merge_commit_sha") != sha or not pull.get("merged_at"):
             continue
-        detail = _api(cfg, f"/pulls/{int(pull['number'])}")
-        who = (detail.get("merged_by") or {}).get("login")
-        return who == cfg.owner, f"PR #{int(pull['number'])} was merged by {who}, not {cfg.owner}"
-    return False, "no merged pull request produced this commit"
+        number = int(pull["number"])
+        # Asked first: the usual case, and GitHub allows few questions without a login.
+        if is_approved_by_owner(cfg, number, (pull.get("head") or {}).get("sha") or ""):
+            return True, f"PR #{number} was approved by {cfg.owner}"
+        who = (_api(cfg, f"/pulls/{number}").get("merged_by") or {}).get("login")
+        return who == cfg.owner, f"PR #{number} was merged by {who}, and {cfg.owner} did not approve its last commit"
+    return False, NO_PULL
+
+
+def _asking_seldom(state: dict[str, Any], approve: Approver) -> Approver:
+    """Remember a no for a while: without a login GitHub answers only 60 questions an hour.
+
+    Not that a commit has no pull request: right after a merge GitHub may not know it yet.
+    """
+
+    def ask(cfg: Config, sha: str) -> tuple[bool, str]:
+        last = state.get("refused") or {}
+        if last.get("sha") == sha and 0 <= time.time() - last["at"] < ASK_AGAIN:
+            return False, last["why"]
+        good, why = approve(cfg, sha)
+        if good or why == NO_PULL:
+            state.pop("refused", None)
+        else:
+            state["refused"] = {"sha": sha, "at": time.time(), "why": why}
+        return good, why
+
+    return ask
 
 
 def last_approved(cfg: Config, applied: str, tip: str, approve: Approver, accepted: set[str]) -> Outcome:
@@ -924,7 +969,7 @@ class _Pass:
         self.save()
 
 
-def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bool = False, reload: Callable[..., None] = _systemctl) -> Outcome:
+def run_pass(cfg: Config, approve: Approver = is_owners_choice, *, installing: bool = False, reload: Callable[..., None] = _systemctl) -> Outcome:
     """Do one pass.
 
     Args:
@@ -937,7 +982,10 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bo
     work = _Pass(cfg, _load_state(cfg, installing=installing))
     if work.version is None and not installing:
         raise ApplyError(f"{cfg.root} is gone: run the install command to set it up again")
-    out = last_approved(cfg, work.applied, fetch(cfg), approve, set(work.state.get("accepted", [])))
+    refused = work.state.get("refused")
+    out = last_approved(cfg, work.applied, fetch(cfg), _asking_seldom(work.state, approve), set(work.state.get("accepted", [])))
+    if work.state.get("refused") != refused:
+        work.save()  # The passes below read the state again.
     old = tree(cfg, work.applied) if work.version else {}
     new = old if work.version and out.applied == work.applied else tree(cfg, out.applied)
     postponed, may_switch = None, installing
@@ -1010,7 +1058,7 @@ def ask_user(question: str) -> bool:
 
 def install(
     cfg: Config,
-    approve: Approver = merged_by_owner,
+    approve: Approver = is_owners_choice,
     systemctl: Callable[..., None] = _systemctl,
     confirm: Callable[[str], bool] = ask_user,
 ) -> Outcome:
@@ -1047,7 +1095,7 @@ def install(
 
 
 def accept(cfg: Config, sha: str) -> None:
-    """Record the user's approval of one commit GitHub does not show as merged by them."""
+    """Record the user's approval of one commit GitHub does not show as merged or approved by them."""
     if not _SHA.fullmatch(sha):
         raise ApplyError("give the full 40-character commit id")
     state = _load_state(cfg)
@@ -1068,7 +1116,7 @@ def _describe(out: Outcome) -> str:
 
 def main() -> int:
     """Command-line entry point."""
-    parser = argparse.ArgumentParser(description="Apply dotfiles the owner merged on GitHub to this machine.")
+    parser = argparse.ArgumentParser(description="Apply dotfiles the owner merged or approved on GitHub to this machine.")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("run", help="do one pass (what the timer runs)")
     commands.add_parser("install", help="set the job up on this machine, once")
