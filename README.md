@@ -26,8 +26,9 @@ Preview without changing anything: `./install.sh -n`
 
 On a machine with the `apply-merged` job, `~` links into `~/.local/share/dotfiles-live/home`,
 not into a checkout. Every two minutes the job fetches `main` and applies commits whose pull
-request **you** merged (theme and display data need no approval). It stops at the first
-commit you did not merge.
+request **you** merged, or whose last commit you approved on GitHub before an agent merged it
+(theme and display data need no approval). It stops at the first commit without either, and
+asks GitHub about it again every ten minutes.
 
 Each update is built as a complete folder in `dotfiles-live/versions`; then `home` is pointed
 at it in one step, so an update is live as a whole or not at all. The last 20 are kept.

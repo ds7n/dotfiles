@@ -32,7 +32,7 @@ Per-project `./CLAUDE.md` / `AGENTS.md` files carry project-specific architectur
 - Conventional commits (feat:, fix:, refactor:, etc.).
 - Branch naming: feat/, fix/, refactor/ prefix + short description; squash merge to keep main history clean.
 - Run tests after significant/major code changes.
-- Solve workflow and tooling problems globally, for every current and future repo and agent (dotfiles: git config, `~/.claude/*.md`, this file), not per project; dotfiles changes go through the PR flow like any repo, and guard-rail files there stop at a `needs-human` PR for the user. What the user merges goes live by itself within minutes (`apply-merged`, status in `~/.local/state/apply-merged/status.json`); never hand over a pull or relink. Project specifics stay in that project's docs.
+- Solve workflow and tooling problems globally, for every current and future repo and agent (dotfiles: git config, `~/.claude/*.md`, this file), not per project; dotfiles changes go through the PR flow like any repo, and guard-rail files there stop at a `needs-human` PR until the user approves it on GitHub. What the user approves or merges goes live by itself within minutes (`apply-merged`, status in `~/.local/state/apply-merged/status.json`); never hand over a pull or relink. Project specifics stay in that project's docs.
 
 ## Autonomy
 The user brings intent, design and judgment; the agent executes. Every piece of work, of any size and in any session (features, fixes, troubleshooting, follow-ups), follows `~/.claude/brief.md`: read it when starting one. The test: after approval the user can work on something else.
@@ -46,7 +46,7 @@ The user brings intent, design and judgment; the agent executes. Every piece of 
 
 ### After approval (alone)
 - Approval covers everything through shipped and verified: commits, pushes, PRs, merges, TestFlight and test builds, installs, branch and worktree cleanup, on the user's own repos. Never ask "should I" or "want me to", never offer one as a next step, never park ready work.
-- Stop only for the reasons listed in `brief.md` (a full versioned release, a guard-rail or security merge, a risky live-system change, a goal out of reach, a stop the brief names, a new account or secret), and only after finishing everything else.
+- Stop only for the reasons listed in `brief.md` (a full versioned release, a guard-rail or security PR that needs the user's approval, a risky live-system change, a goal out of reach, a stop the brief names, a new account or secret), and only after finishing everything else.
 - Try every step before handing it over. Never predict a failure: run it and read the error. Cleanup and verification are never the user's.
 - A permission or sandbox denial is never worked around: take another permitted route, or log it, finish the rest and report it once.
 - Exception: when the user asks to be guided and do the work themselves, guide.
@@ -106,7 +106,7 @@ Repos the user doesn't own, issues, messages, email, publishing packages, and re
 ## Security
 - Never commit .env files or secrets.
 - Data directories (data/) should always be gitignored.
-- Never weaken sandbox or permission settings, and never edit code that runs outside the sandbox (agent hooks, status line, shell rc files, git config and hooks) except as a PR the user merges, for a change they asked for or approved in a brief.
+- Never weaken sandbox or permission settings, and never edit code that runs outside the sandbox (agent hooks, status line, shell rc files, git config and hooks) except as a PR that is merged only by the user or after they approved its exact commit on GitHub, for a change they asked for or approved in a brief.
 
 ## Bash / Shell
 - Run `gh` and `git push/fetch/pull/clone/ls-remote` as standalone commands: no `cd X &&`, `git -C`, pipes or chaining (Claude Code: a hook blocks them otherwise, since only a standalone command gets credentials).

@@ -456,18 +456,104 @@ class ApplyMerged(unittest.TestCase):
             self.run_pass()
         self.assertEqual(self.read(".claude/CLAUDE.md"), "rules\nsecurity fix\n")
 
-    def merged(self, sha: str, pulls: list[dict[str, Any]], who: str | None) -> tuple[bool, str]:
-        detail = {"merged_by": {"login": who} if who else None}
-        with mock.patch.object(am, "_api", side_effect=lambda _cfg, path: pulls if path == f"/commits/{sha}/pulls" else detail):
-            found: tuple[bool, str] = am.merged_by_owner(self.cfg, sha)
+    def merged(self, sha: str, pulls: list[dict[str, Any]], who: str | None, reviews: list[dict[str, Any]] | None = None) -> tuple[bool, str]:
+        answers: dict[str, Any] = {f"/commits/{sha}/pulls": pulls, "/pulls/7": {"merged_by": {"login": who} if who else None}}
+        for page in range(1, 4):
+            answers[f"/pulls/7/reviews?per_page=100&page={page}"] = (reviews or [])[(page - 1) * 100 : page * 100]
+        with mock.patch.object(am, "_api", side_effect=lambda _cfg, path: answers[path]):
+            found: tuple[bool, str] = am.is_owners_choice(self.cfg, sha)
             return found
+
+    def test_the_owners_approval_of_the_merged_commit_counts_like_a_merge(self) -> None:
+        sha, head = "b" * 40, "a" * 40
+        pull = {"number": 7, "merge_commit_sha": sha, "merged_at": "2026-12-27", "head": {"sha": head}}
+        yes = {"id": 20, "user": {"login": "ds7n"}, "state": "APPROVED", "commit_id": head}
+        good = (True, "PR #7 was approved by ds7n")
+        no = (False, "PR #7 was merged by ds7n-bot, and ds7n did not approve its last commit")
+
+        def ask(*reviews: dict[str, Any], pull: dict[str, Any] = pull) -> tuple[bool, str]:
+            return self.merged(sha, [pull], "ds7n-bot", list(reviews))
+
+        self.assertEqual(ask(yes), good)
+        for change in ({"user": {"login": "ds7n-bot"}}, {"user": None}, {"commit_id": "c" * 40}, {"commit_id": None}, {"state": "DISMISSED"}, {"state": "CHANGES_REQUESTED"}, {"state": "COMMENTED"}):
+            self.assertEqual(ask({**yes, **change}), no, change)
+        self.assertEqual(ask(yes, {**yes, "id": 21, "state": "COMMENTED"}), good)
+        self.assertEqual(ask(yes, {**yes, "id": 21, "user": {"login": "ds7n-bot"}, "state": "CHANGES_REQUESTED"}), good)
+        for newer in ("DISMISSED", "CHANGES_REQUESTED"):
+            self.assertEqual(ask({**yes, "id": 21, "state": newer}, yes), no, newer)
+        self.assertEqual(ask({**yes, "id": 19, "state": "CHANGES_REQUESTED"}, yes), good)
+        # A pull request GitHub gives no last commit for is not approved, whatever the review says.
+        self.assertEqual(ask({**yes, "commit_id": ""}, pull={**pull, "head": None}), no)
+        # The newest decision may be on a later page.
+        chat = [{**yes, "id": number, "state": "COMMENTED"} for number in range(100)]
+        self.assertEqual(ask(*chat, {**yes, "id": 200}), good)
+        self.assertEqual(ask({**yes, "id": 0}, *chat[1:], {**yes, "id": 200, "state": "DISMISSED"}), no)
+
+    def test_a_no_from_github_is_remembered_for_ten_minutes(self) -> None:
+        self.install()
+        bad = self.commit({".claude/CLAUDE.md": "agent\n"})
+        answers, asked = [(False, "no"), (False, "still no"), (True, "")], []
+
+        def approve(_cfg: Any, sha: str) -> tuple[bool, str]:
+            asked.append(sha)
+            return answers[len(asked) - 1]
+
+        def why() -> str | None:
+            found: str | None = am.run_pass(self.cfg, approve, reload=self.systemctl).why
+            return found
+
+        self.assertEqual((why(), why()), ("no", "no"))
+        self.now += am.ASK_AGAIN - 1
+        self.assertEqual((why(), asked), ("no", [bad]))
+        self.now += 1
+        self.assertEqual((why(), asked), ("still no", [bad] * 2))
+        self.now -= 1  # A clock that was set back must not keep the answer for longer.
+        self.assertEqual((why(), asked), (None, [bad] * 3))
+        self.assertEqual(self.read(".claude/CLAUDE.md"), "agent\n")
+        self.assertNotIn("refused", am._load_state(self.cfg))
+
+    def test_a_no_counts_for_its_commit_only_and_an_unknown_pull_request_is_asked_again(self) -> None:
+        self.install()
+        first = self.commit({".claude/CLAUDE.md": "one\n"})
+        asked: list[str] = []
+
+        def refuse(_cfg: Any, sha: str) -> tuple[bool, str]:
+            asked.append(sha)
+            return False, f"no to {sha}" if sha == first else am.NO_PULL
+
+        self.assertEqual(am.run_pass(self.cfg, refuse, reload=self.systemctl).why, f"no to {first}")
+        am.accept(self.cfg, first)
+        second = self.commit({".claude/CLAUDE.md": "two\n"})
+        for _ in range(2):
+            self.assertEqual(am.run_pass(self.cfg, refuse, reload=self.systemctl).why, am.NO_PULL)
+        self.assertEqual(asked, [first, second, second])
+
+    def test_a_yes_to_an_earlier_commit_that_has_to_wait_keeps_the_no_to_a_later_one(self) -> None:
+        self.install()
+        good = self.commit({".tmux.conf": "good\n"})
+        bad = self.commit({".claude/CLAUDE.md": "agent\n"})
+        self.refused.add(bad)
+        asked: list[str] = []
+
+        def approve(cfg: Any, sha: str) -> tuple[bool, str]:
+            asked.append(sha)
+            return self.approve(cfg, sha)
+
+        self.busy = lambda: True
+        for _ in range(2):
+            out = am.run_pass(self.cfg, approve, reload=self.systemctl)
+            self.assertEqual((out.applied, out.waiting), (self.first, bad))
+        self.assertEqual(asked, [good, bad, good])
+        self.busy = lambda: False
+        self.assertEqual(am.run_pass(self.cfg, approve, reload=self.systemctl).applied, good)
+        self.assertEqual(asked, [good, bad, good, good])
 
     def test_who_merged_decides(self) -> None:
         sha = "b" * 40
         pull = {"number": 7, "merge_commit_sha": sha, "merged_at": "2026-12-27"}
         self.assertTrue(self.merged(sha, [pull], "ds7n")[0])
-        self.assertEqual(self.merged(sha, [pull], "ds7n-bot"), (False, "PR #7 was merged by ds7n-bot, not ds7n"))
-        self.assertEqual(self.merged(sha, [pull], None), (False, "PR #7 was merged by None, not ds7n"))
+        self.assertEqual(self.merged(sha, [pull], "ds7n-bot"), (False, "PR #7 was merged by ds7n-bot, and ds7n did not approve its last commit"))
+        self.assertEqual(self.merged(sha, [pull], None), (False, "PR #7 was merged by None, and ds7n did not approve its last commit"))
         direct = (False, "no merged pull request produced this commit")
         self.assertEqual(self.merged(sha, [], "ds7n"), direct)
         self.assertEqual(self.merged(sha, [{**pull, "merge_commit_sha": "c" * 40}], "ds7n"), direct)
@@ -477,7 +563,7 @@ class ApplyMerged(unittest.TestCase):
         self.install()
         self.commit({".tmux.conf": "new\n"})
         with mock.patch.object(am.urllib.request, "urlopen", side_effect=am.urllib.error.URLError("down")):
-            with self.assertRaisesRegex(am.ApplyError, "could not ask GitHub who merged"):
+            with self.assertRaisesRegex(am.ApplyError, "could not ask GitHub who merged or approved"):
                 am.run_pass(self.cfg, reload=self.systemctl)
         self.assertEqual(self.read(".tmux.conf"), TMUX)
 
