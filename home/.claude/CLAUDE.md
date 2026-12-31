@@ -106,7 +106,7 @@ Repos the user doesn't own, issues, messages, email, publishing packages, and re
 ## Security
 - Never commit .env files or secrets.
 - Data directories (data/) should always be gitignored.
-- Never weaken sandbox or permission settings, and never edit code that runs outside the sandbox (agent hooks, status line, shell rc files, git config and hooks) except as a PR the user merges, for a change they asked for or approved in a brief.
+- Never weaken sandbox or permission settings, and never edit code that runs outside the sandbox (agent hooks, status line, shell rc files, git config and hooks) except as a PR that is merged only by the user or after they approved its exact commit on GitHub, for a change they asked for or approved in a brief.
 
 ## Bash / Shell
 - Run `gh` and `git push/fetch/pull/clone/ls-remote` as standalone commands: no `cd X &&`, `git -C`, pipes or chaining (Claude Code: a hook blocks them otherwise, since only a standalone command gets credentials).
