@@ -1238,6 +1238,21 @@ class ApplyMerged(unittest.TestCase):
         self.run_pass()
         self.assertEqual((self.read(".tmux.conf"), self.saved()), ("ONE\ntwo\nthree\nfour\nFIVE\n", {}))
 
+    def test_an_edit_saved_over_a_link_while_waiting_goes_live_in_that_pass(self) -> None:
+        self.install()
+        looks = [True, False, False]
+
+        def busy() -> bool:
+            if len(looks) == 3:
+                self.replace(".tmux.conf", "mine\n")
+            return looks.pop(0)
+
+        self.busy = busy
+        sha = self.commit({".claude/CLAUDE.md": "new rules\n"})
+        self.assertEqual(self.run_pass().applied, sha)
+        self.assertEqual(((self.live / ".tmux.conf").read_text(), self.read(".claude/CLAUDE.md")), ("mine\n", "new rules\n"))
+        self.assertTrue((self.home / ".tmux.conf").is_symlink())
+
     def test_every_local_edit_that_needs_a_switch_waits_for_a_gap(self) -> None:
         def saved_over() -> None:
             self.replace(".tmux.conf", "mine\n")
@@ -1353,14 +1368,36 @@ class ApplyMerged(unittest.TestCase):
             self.replace(".tmux.conf", TMUX)
             (self.home / ".tmux.conf").chmod(0o600)
 
-        for edit, text, applied in ((update, TMUX, False), (saved_over, "mine\n", True), (private, TMUX, True)):
+        def both() -> None:
+            update()
+            saved_over()
+
+        def saved_again() -> None:
+            self.replace(".tmux.conf", "mine\n")
+
+        cases = (
+            (update, TMUX, False),
+            (saved_over, "mine\n", True),
+            (private, TMUX, True),
+            (both, "mine\n", False),
+            (saved_again, "mine\n", True),
+        )
+        for edit, text, applied in cases:
             with self.subTest(edit.__name__):
                 self.setUp()
                 self.install()
-                if edit is update:  # The live file is the same as the update, until just after the dry run.
+                if edit in (update, both):  # The live file is the same as the update, until just after the dry run.
                     self.commit({".tmux.conf": "new\n"})
                     (self.live / ".tmux.conf").write_text("new\n")
-                self.busy = lambda: True
+                if edit is saved_again:  # The first save changes nothing, so the dry run expects no switch.
+                    self.replace(".tmux.conf", TMUX)
+                seen: set[tuple[str, int]] = set()  # What programs read in ~ during the wait.
+
+                def busy(seen: Any = seen) -> bool:
+                    seen.add((self.read(".tmux.conf"), (self.home / ".tmux.conf").stat().st_mode & 0o777))
+                    return True
+
+                self.busy = busy
                 gather, trials, live = am._Pass.gather, [], self.live_now()
 
                 def gather_and_edit(work: Any, *args: Any, edit: Any = edit, gather: Any = gather, trials: Any = trials) -> Any:
@@ -1374,7 +1411,8 @@ class ApplyMerged(unittest.TestCase):
                 with mock.patch.object(am._Pass, "gather", gather_and_edit):
                     out = self.run_pass()
                 self.assertEqual((out.applied == self.git("rev-parse", "HEAD"), self.slept, len(trials)), (applied, am.GAP_WAIT, 2))
-                self.assertEqual((self.read(".tmux.conf"), self.saved(), self.live_now() != live), (text, {}, applied))
+                self.assertEqual((self.read(".tmux.conf"), self.saved(), self.live_now() != live), (text, {}, applied or edit is both))
+                self.assertEqual(seen, {(text, 0o600 if edit is private else 0o644)})
 
     def test_nothing_is_moved_or_saved_before_the_wait(self) -> None:
         self.install()

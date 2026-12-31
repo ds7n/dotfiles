@@ -516,6 +516,8 @@ class _Pass:
         self.state = state
         self.dry = dry
         self.untaken: list[tuple[str, dict[str, Any], Files]] = []  # What a dry pass left in ~.
+        self.expected: dict[str, str] | None = None  # The marks of the only edits to take out of ~, if not all.
+        self.is_surprised = False  # Whether another edit was there, and left there.
         self.notes: list[str] = []
         self.version = self._current()
         known = self.state.setdefault("versions", {}).get(self.version, {})
@@ -616,6 +618,9 @@ class _Pass:
             try:
                 with _parent(self.cfg.home, rel) as (folder, name):
                     if _kind(name, folder) == stat.S_IFREG and (edit := _read(name, folder)):
+                        if self.expected is not None and self.expected.get(rel) != edit.mark:
+                            self.is_surprised = True
+                            continue
                         found[rel] = edit
                         left[rel] = (rel in early and before.get(rel)) or mine.mark
             except (BlockedError, FileNotFoundError):
@@ -902,8 +907,10 @@ def run_pass(cfg: Config, approve: Approver = merged_by_owner, *, installing: bo
             may_switch = True
         # The user may have edited something since: while this waited, or before that while it fetched.
         work = _Pass(cfg, _load_state(cfg, installing=installing))
+        if not may_switch:  # An edit the trial did not see stays in ~, where it works, until there may be a switch.
+            work.expected = {rel: entry.mark for _, _, found in trial.untaken for rel, entry in found.items()}
         result, took = work.gather(old, new)
-        if may_switch or not work.needs_switch(result.files):
+        if may_switch or not (work.is_surprised or work.needs_switch(result.files)):
             break  # Otherwise something was edited after the trial, so it has to be decided again.
     if postponed:
         work.notes.append(f"{postponed[:12]}: goes live once no sandboxed command is running, or after about {MAX_POSTPONED // 60} minutes")
