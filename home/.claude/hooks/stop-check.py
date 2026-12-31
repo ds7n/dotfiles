@@ -3,8 +3,8 @@
 
 Runs as a Claude Code hook on ``Stop`` and on ``PreToolUse`` for ``AskUserQuestion``.
 A session is armed when the agent runs ``echo "BRIEF APPROVED: <slug>"`` and disarmed by
-``BRIEF CLOSED: <slug>`` (see ~/.claude/brief.md). Before approval the check does nothing:
-stopping to talk is what design is for.
+``BRIEF CLOSED: <slug>`` with the same slug (see ~/.claude/brief.md). Before approval the
+check does nothing: stopping to talk is what design is for.
 
 The marker is a command because Claude Code may store the text an agent writes between
 tool calls only as a summary, so a marker written there is lost. Commands and final
@@ -21,9 +21,11 @@ at most once in a row. It fails open: an error here never blocks a session.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -77,25 +79,38 @@ class Verdict:
     message: str = ""
 
 
-def assistant_texts(lines: Iterable[str]) -> Iterator[str]:
-    """Yield the main agent's message texts from transcript lines, oldest first."""
+def earlier_texts(lines: Iterable[str], last: str) -> list[str]:
+    """Return the main agent's messages and markers before its final message, oldest first.
+
+    The transcript may or may not hold the final message yet. If it does, nothing follows it
+    there, so the same words before a command or a reply by the user are an earlier message.
+    """
+    texts: list[str] = []
+    final = False  # Whether the newest text is the final message, as far as read.
     for line in lines:
-        if '"assistant"' not in line:
+        if '"assistant"' not in line and '"user"' not in line:
             continue
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain"):
+        if not isinstance(row, dict) or row.get("type") not in ("assistant", "user") or row.get("isSidechain"):
+            continue
+        final = False
+        if row["type"] == "user":
             continue
         content = (row.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "text":
-                yield str(block.get("text", ""))
-            elif block.get("type") == "tool_use" and (marker := _command_marker(block)):
-                yield marker
+                texts.append(str(block.get("text", "")))
+                final = texts[-1].strip() == last.strip()
+            elif block.get("type") == "tool_use":
+                final = False
+                if marker := _command_marker(block):
+                    texts.append(marker)
+    return texts[:-1] if final else texts
 
 
 def _command_marker(block: dict[str, Any]) -> str | None:
@@ -111,21 +126,22 @@ def _command_marker(block: dict[str, Any]) -> str | None:
 
 
 def armed_brief(texts: Iterable[str], last: str) -> str | None:
-    """Return the approved brief's name, or None.
+    """Return the latest approved brief that is still open, or None.
 
     Args:
-        texts: Earlier messages, oldest first. They may or may not include ``last``.
+        texts: Earlier messages, oldest first, without ``last``.
         last: The final message. A brief closed in it still counts as open for this
             stop, so closing a brief does not skip the check on its own debrief.
     """
-    brief: str | None = None
+    briefs: list[str] = []  # Still open, latest approval last.
     for text in texts:
-        if text.strip() == last.strip():
-            continue
         for kind, name in _MARKER.findall(text):
-            brief = name if kind == "APPROVED" else None
-    opened = [name for kind, name in _MARKER.findall(last) if kind == "APPROVED"]
-    return opened[-1] if opened else brief
+            if name in briefs:
+                briefs.remove(name)
+            if kind == "APPROVED":
+                briefs.append(name)
+    briefs += [name for kind, name in _MARKER.findall(last) if kind == "APPROVED"]
+    return briefs[-1] if briefs else None
 
 
 def _outside_code(text: str) -> str:
@@ -178,11 +194,41 @@ def _read_lines(path: str) -> Iterator[str]:
         yield from handle
 
 
+def _open_log() -> int:
+    """Open the log for appending, refusing anything that could aim the write elsewhere.
+
+    The hook runs outside the agent's sandbox, so a link planted at the log, or at a folder on
+    the way to it from your home, would otherwise have it append to another file of yours.
+    """
+    top = Path.home() if STATE.is_relative_to(Path.home()) else STATE.parent
+    top.mkdir(parents=True, exist_ok=True)
+    folder = os.open(top, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in STATE.relative_to(top).parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=folder)
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = below
+        # Non-blocking, so a pipe planted here cannot stall the stop.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open("log.jsonl", flags, 0o600, dir_fd=folder)
+    finally:
+        os.close(folder)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise OSError("log.jsonl is not a plain file with a single name")
+    return fd
+
+
 def _log(entry: dict[str, Any]) -> None:
-    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(STATE / "log.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry) + "\n")
+    """Append one entry, or say why not: an unwritable log must not change the verdict."""
+    try:
+        with os.fdopen(_open_log(), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\n")
+    except OSError as error:
+        print(f"stop-check: not logged: {type(error).__name__}: {error}", file=sys.stderr)
 
 
 def run_hook(event: dict[str, Any], mode: str) -> dict[str, Any] | None:
@@ -190,7 +236,7 @@ def run_hook(event: dict[str, Any], mode: str) -> dict[str, Any] | None:
     transcript = event.get("transcript_path") or ""
     last = str(event.get("last_assistant_message") or "")
     asking = event.get("hook_event_name") == "PreToolUse"
-    texts = assistant_texts(_read_lines(transcript)) if transcript and Path(transcript).is_file() else iter(())
+    texts = earlier_texts(_read_lines(transcript), last) if transcript and Path(transcript).is_file() else []
     brief = armed_brief(texts, last)
     if brief is None:
         return None
