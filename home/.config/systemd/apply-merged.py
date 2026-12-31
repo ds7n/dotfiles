@@ -582,12 +582,27 @@ class _Pass:
                     if swap:
                         out.symlink_to(link)
                     _rename(folder, name, to, name, swap=swap)
+                    if swap and self._is_unexpected(rel, _read(name, to)):
+                        # Saved again just before it was moved: back at once, so the edit keeps working.
+                        _rename(folder, name, to, name, swap=True)
+                        if _kind(name, to) != stat.S_IFLNK:  # And once more in between: the newest one stays in ~.
+                            _rename(folder, name, to, name, swap=True)
+                            if older := _read(name, to):
+                                left[rel] = older.mark  # Replaced by the newer save, so it is no edit to take in.
+                                self.save()
             except (BlockedError, OSError) as error:
                 self.notes.append(f"~/{rel}: could not be moved: {error}")
             finally:
                 os.close(to)
             if out.is_symlink() and os.readlink(out) == link:
                 out.unlink()
+
+    def _is_unexpected(self, rel: str, edit: Entry | None) -> bool:
+        """Whether a file in ~ is not as the trial saw it, so that it must stay there for now."""
+        if self.expected is None or (edit is not None and self.expected.get(rel) == edit.mark):
+            return False
+        self.is_surprised = True
+        return True
 
     def _replaced(self) -> str | None:
         """Name the version that the live one replaced, until a pass has looked at it since."""
@@ -618,8 +633,7 @@ class _Pass:
             try:
                 with _parent(self.cfg.home, rel) as (folder, name):
                     if _kind(name, folder) == stat.S_IFREG and (edit := _read(name, folder)):
-                        if self.expected is not None and self.expected.get(rel) != edit.mark:
-                            self.is_surprised = True
+                        if self._is_unexpected(rel, edit):
                             continue
                         found[rel] = edit
                         left[rel] = (rel in early and before.get(rel)) or mine.mark
