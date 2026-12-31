@@ -24,6 +24,7 @@ SETTINGS = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
 TMUX = "one\ntwo\nthree\nfour\nfive\n"
 TIMER = ".config/systemd/user/apply-merged.timer"
 KILLED = 77
+IS_SANDBOX_RUNNING = am._is_sandbox_running
 
 
 class ApplyMerged(unittest.TestCase):
@@ -53,6 +54,22 @@ class ApplyMerged(unittest.TestCase):
         self.refused: set[str] = set()
         self.asked: list[str] = []
         self.answer = True
+        # Whether a sandboxed command runs, at each look. No test waits for real.
+        self.busy: Callable[[], bool] = lambda: False
+        for target, name, fake in (
+            (am, "_is_sandbox_running", lambda: self.busy()),
+            (am.time, "sleep", self.sleep),
+            (am.time, "time", lambda: self.now),
+            (am.time, "monotonic", lambda: self.now),
+        ):
+            patch = mock.patch.object(target, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.slept, self.now = 0.0, 1e6
+
+    def sleep(self, seconds: float) -> None:
+        self.slept += seconds
+        self.now += seconds
 
     def git(self, *args: str) -> str:
         cmd = ["git", "-C", str(self.up), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args]
@@ -1111,6 +1128,382 @@ class ApplyMerged(unittest.TestCase):
             with self.assertRaisesRegex(am.ApplyError, message):
                 self.run_pass()
         self.assertEqual(self.read(".tmux.conf"), TMUX)
+
+    # Sandboxed commands
+    def live_now(self) -> str:
+        return os.readlink(self.live)
+
+    def test_an_update_waits_for_a_gap_between_sandboxed_commands(self) -> None:
+        self.install()
+        looks = [True, True, False, True, False, False]
+        self.busy = lambda: looks.pop(0)
+        sha = self.commit({".tmux.conf": "new\n"})
+        out = self.run_pass()
+        self.assertEqual((out.applied, out.notes, looks, self.slept), (sha, [], [], 5))
+        self.assertEqual(self.read(".tmux.conf"), "new\n")
+        self.assertNotIn("postponed", self.state())
+
+    def test_two_quiet_looks_count_only_a_full_second_apart(self) -> None:
+        # Each look takes a moment, so the last sleep before the 60 seconds are over is a short one.
+        for busy_looks, goes_live in ((58, True), (59, False)):
+            with self.subTest(busy_looks=busy_looks):
+                self.setUp()
+                self.install()
+                looks = [True] * busy_looks
+
+                def busy(looks: Any = looks) -> bool:
+                    self.now += 0.015625
+                    return bool(looks) and looks.pop()
+
+                self.busy = busy
+                sha = self.commit({".tmux.conf": "new\n"})
+                self.assertEqual(self.run_pass().applied, sha if goes_live else self.first)
+
+    def test_an_update_is_postponed_while_a_sandboxed_command_runs(self) -> None:
+        self.install()
+        live = self.live_now()
+        self.busy = lambda: True
+        start = self.now
+        sha = self.commit({".tmux.conf": "new\n"})
+        out = self.run_pass()
+        self.assertEqual((out.applied, out.waiting, self.live_now(), self.slept), (self.first, None, live, am.GAP_WAIT))
+        self.assertEqual(out.notes, [f"{sha[:12]}: goes live once no sandboxed command is running, or after about 30 minutes"])
+        self.assertEqual((self.read(".tmux.conf"), self.state()["applied"], self.state()["postponed"]), (TMUX, self.first, start))
+        self.now = start + am.MAX_POSTPONED - am.GAP_WAIT - 1
+        self.assertEqual(self.run_pass().applied, self.first)
+
+    def test_an_update_goes_live_at_the_limit(self) -> None:
+        for early in (0, 10, am.GAP_WAIT):  # A pass that starts this long before the limit waits just until then.
+            with self.subTest(early=early):
+                self.busy = lambda: False
+                self.setUp()
+                self.install()
+                self.busy = lambda: True
+                sha = self.commit({".tmux.conf": "new\n"})
+                limit = self.now + am.MAX_POSTPONED
+                self.run_pass()
+                self.now, self.slept = limit - early, 0
+                self.assertEqual((self.run_pass().applied, self.slept, self.now), (sha, early, limit))
+                self.assertEqual(self.read(".tmux.conf"), "new\n")
+                self.assertNotIn("postponed", self.state())
+
+    def test_a_wait_that_was_stopped_counts(self) -> None:
+        self.install()
+        self.busy = mock.Mock(side_effect=KeyboardInterrupt)
+        start = self.now
+        self.commit({".tmux.conf": "new\n"})
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_pass()
+        self.assertEqual(self.state()["postponed"], start)
+
+    def test_each_update_is_postponed_anew(self) -> None:
+        for how in ("live", "reverted"):
+            with self.subTest(how):
+                self.setUp()
+                self.install()
+                self.busy = lambda: True
+                self.commit({".tmux.conf": "new\n"})
+                self.run_pass()
+                if how == "live":
+                    self.busy = lambda: False
+                else:
+                    self.commit({".tmux.conf": TMUX})
+                before = self.run_pass().applied
+                self.busy = lambda: True
+                self.commit({".tmux.conf": "newer\n"})
+                self.now += am.MAX_POSTPONED
+                self.assertEqual(self.run_pass().applied, before)
+
+    def test_a_clock_set_back_does_not_stop_updates(self) -> None:
+        self.install()
+        self.busy = lambda: True
+        sha = self.commit({".tmux.conf": "new\n"})
+        self.run_pass()
+        self.now -= 1e5
+        self.assertEqual(self.run_pass().applied, sha)
+
+    def test_an_edit_goes_live_while_an_update_is_postponed(self) -> None:
+        self.install()
+        self.busy = lambda: True
+        self.commit({".claude/CLAUDE.md": "new rules\n"})
+        self.replace(".tmux.conf", "mine\n")
+        self.assertEqual(self.run_pass().applied, self.first)
+        self.assertEqual((self.read(".tmux.conf"), self.read(".claude/CLAUDE.md")), ("mine\n", "rules\n"))
+        self.assertEqual((self.live / ".tmux.conf").read_text(), "mine\n")
+        self.assertTrue((self.home / ".tmux.conf").is_symlink())
+
+    def test_an_edit_alone_is_never_postponed(self) -> None:
+        self.install()
+        self.busy = lambda: True
+        self.replace(".tmux.conf", "mine\n")
+        out = self.run_pass()
+        self.assertEqual((out.notes, self.slept), ([".tmux.conf: took in a change made in ~"], am.GAP_WAIT))
+        self.assertEqual(((self.live / ".tmux.conf").read_text(), "postponed" in self.state()), ("mine\n", False))
+
+    def test_an_edit_made_while_waiting_is_kept(self) -> None:
+        self.install()
+        looks = [True, False, False]
+
+        def busy() -> bool:
+            if len(looks) == 3:
+                (self.live / ".tmux.conf").write_text(TMUX.replace("five", "FIVE"))
+            return looks.pop(0)
+
+        self.busy = busy
+        self.commit({".tmux.conf": TMUX.replace("one", "ONE")})
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), self.saved()), ("ONE\ntwo\nthree\nfour\nFIVE\n", {}))
+
+    def test_an_edit_saved_just_before_the_move_stays_in_place_during_the_wait(self) -> None:
+        # What is saved right before each swap of the file and its link, and what is seen in ~ from then on.
+        one, two, three, four = (("mine\n", 0o644), ("second\n", 0o644), ("third\n", 0o644), ("fourth\n", 0o644))
+        cases = (
+            ("text", [one], False),
+            ("private", [(TMUX, 0o600)], False),
+            ("with an update", [one], True),
+            ("twice", [one, two], False),
+            ("three times", [one, two, three], False),
+            ("three times, then private", [one, two, ("second\n", 0o600)], False),
+            ("three times with an update", [one, two, three], True),
+            ("four times", [one, two, three, four], False),
+            ("back to the first text", [one, two, one], False),
+        )
+        for name, saves, update in cases:
+            with self.subTest(name):
+                self.setUp()
+                self.install()
+                if update:  # The live file is the same as the update, until the save.
+                    self.commit({".claude/CLAUDE.md": "new rules\n"})
+                    (self.live / ".claude/CLAUDE.md").write_text("new rules\n")
+                self.replace(".tmux.conf", TMUX)  # Changes nothing, so the dry run expects no switch.
+                rename, left, seen = am._rename, list(saves), set()
+                text, mode = saves[-1]
+
+                def save_and_rename(*args: Any, swap: bool = False, rename: Any = rename, left: Any = left, update: bool = update) -> None:
+                    if swap and left:
+                        new_text, new_mode = left.pop(0)
+                        self.replace(".tmux.conf", new_text)
+                        (self.home / ".tmux.conf").chmod(new_mode)
+                        if update:
+                            (self.live / ".claude/CLAUDE.md").write_text("rules\n")
+                    rename(*args, swap=swap)
+
+                def busy(seen: Any = seen) -> bool:
+                    seen.add((self.read(".tmux.conf"), (self.home / ".tmux.conf").stat().st_mode & 0o777))
+                    return True
+
+                self.busy = busy
+                with mock.patch.object(am, "_rename", save_and_rename):
+                    out = self.run_pass()
+                self.assertEqual((left, seen, self.slept), ([], {(text, mode)}, am.GAP_WAIT))
+                self.assertEqual(out.applied, self.first)
+                self.assertEqual(((self.live / ".tmux.conf").read_text(), self.read(".tmux.conf")), (text, text))
+                self.assertEqual((self.live / ".tmux.conf").stat().st_mode & 0o777, mode)
+                self.assertTrue((self.home / ".tmux.conf").is_symlink())
+                self.run_pass()  # Nor does an older save come back later.
+                self.assertEqual((self.read(".tmux.conf"), self.saved()), (text, {}))
+
+    def test_an_edit_saved_over_a_link_while_waiting_goes_live_in_that_pass(self) -> None:
+        self.install()
+        looks = [True, False, False]
+
+        def busy() -> bool:
+            if len(looks) == 3:
+                self.replace(".tmux.conf", "mine\n")
+            return looks.pop(0)
+
+        self.busy = busy
+        sha = self.commit({".claude/CLAUDE.md": "new rules\n"})
+        self.assertEqual(self.run_pass().applied, sha)
+        self.assertEqual(((self.live / ".tmux.conf").read_text(), self.read(".claude/CLAUDE.md")), ("mine\n", "new rules\n"))
+        self.assertTrue((self.home / ".tmux.conf").is_symlink())
+
+    def test_every_local_edit_that_needs_a_switch_waits_for_a_gap(self) -> None:
+        def saved_over() -> None:
+            self.replace(".tmux.conf", "mine\n")
+
+        def open_writer() -> None:
+            self.replace(".tmux.conf", "start\n")
+            with (self.home / ".tmux.conf").open("a") as writer:
+                self.run_pass()
+                writer.write("mine\n")
+
+        def during_a_switch() -> None:
+            old = self.live.resolve() / ".tmux.conf"
+            self.commit({".claude/CLAUDE.md": "new rules\n"})
+            self.run_pass()
+            old.write_text("mine\n")
+
+        def private() -> None:
+            self.replace(".tmux.conf", TMUX)
+            (self.home / ".tmux.conf").chmod(0o600)
+
+        for edit, text in ((saved_over, "mine\n"), (open_writer, "start\nmine\n"), (during_a_switch, "mine\n"), (private, TMUX)):
+            with self.subTest(edit.__name__):
+                self.setUp()
+                self.install()
+                edit()
+                live, self.slept = self.live_now(), 0
+                looks = [True, True, False, False]
+                self.busy = lambda looks=looks: looks.pop(0)
+                self.run_pass()
+                self.assertEqual((self.read(".tmux.conf"), looks, self.slept), (text, [], 3))
+                self.assertNotEqual(self.live_now(), live)
+
+    def test_the_old_layout_is_converted_in_a_gap(self) -> None:
+        self.old_layout()
+        self.replace(".tmux.conf", "mine\n")
+        looks = [True, False, False]
+        self.busy = lambda: looks.pop(0)
+        self.run_pass()
+        self.assertEqual((looks, self.slept, self.live.is_symlink(), self.read(".tmux.conf")), ([], 2, True, "mine\n"))
+
+    def test_a_pass_that_does_not_switch_does_not_wait_and_restores_links(self) -> None:
+        def nothing() -> None:
+            pass
+
+        def placeholder() -> None:
+            self.replace(".tmux.conf", "")
+            (self.home / ".tmux.conf").chmod(0o444)
+
+        def same_content() -> None:
+            self.replace(".tmux.conf", TMUX)
+
+        def readme_only() -> None:
+            self.commit({"README.md": "hello\n"}, root=".")
+
+        def reverted() -> None:
+            self.commit({".tmux.conf": "new\n"})
+            self.commit({".tmux.conf": TMUX})
+
+        for change in (nothing, placeholder, same_content, readme_only, reverted):
+            with self.subTest(change.__name__):
+                self.setUp()
+                self.install()
+                live = self.live_now()
+                change()
+                self.busy = lambda: True
+                (self.home / ".claude/CLAUDE.md").rename(self.home / ".claude/.CLAUDE.md.claude-sandbox-quarantine-0")
+                out = self.run_pass()
+                self.assertEqual((out.applied, out.notes, self.slept), (self.git("rev-parse", "HEAD"), [], 0))
+                self.assertEqual((self.read(".claude/CLAUDE.md"), self.live_now()), ("rules\n", live))
+                self.assertTrue((self.home / ".tmux.conf").is_symlink())
+
+    def test_a_postponed_update_saves_no_copy_of_an_edit_it_conflicts_with(self) -> None:
+        self.install()
+        (self.live / ".tmux.conf").write_text("mine\n")
+        self.busy = lambda: True
+        self.commit({".tmux.conf": "new\n"})
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), self.saved(), self.state().get("recent", [])), ("mine\n", {}, []))
+        self.busy = lambda: False
+        self.run_pass()
+        self.assertEqual((self.read(".tmux.conf"), self.saved()), ("new\n", {".tmux.conf": "mine\n"}))
+
+    def test_an_edit_during_the_fetch_causes_no_switch_without_a_gap(self) -> None:
+        for how in ("same as the update", "saved twice"):
+            with self.subTest(how):
+                self.setUp()
+                self.install()
+                live = self.live_now()
+                if how == "same as the update":
+                    self.commit({".tmux.conf": "new\n"})
+                fetch = am.fetch
+
+                def edit_and_fetch(cfg: Any, how: str = how, fetch: Any = fetch) -> str:
+                    (self.live / ".tmux.conf").write_text("new\n")
+                    if how == "saved twice":
+                        self.replace(".tmux.conf", "new\n")
+                    return str(fetch(cfg))
+
+                self.busy = lambda: True
+                with mock.patch.object(am, "fetch", edit_and_fetch):
+                    out = self.run_pass()
+                self.assertEqual((out.applied, self.live_now(), self.slept), (self.git("rev-parse", "HEAD"), live, 0))
+                self.assertEqual((self.read(".tmux.conf"), self.saved()), ("new\n", {}))
+
+    def test_an_edit_right_after_the_dry_run_causes_no_switch_without_a_gap(self) -> None:
+        def update() -> None:
+            (self.live / ".tmux.conf").write_text(TMUX)
+
+        def saved_over() -> None:
+            self.replace(".tmux.conf", "mine\n")
+
+        def private() -> None:
+            self.replace(".tmux.conf", TMUX)
+            (self.home / ".tmux.conf").chmod(0o600)
+
+        def both() -> None:
+            update()
+            saved_over()
+
+        def saved_again() -> None:
+            self.replace(".tmux.conf", "mine\n")
+
+        cases = (
+            (update, TMUX, False),
+            (saved_over, "mine\n", True),
+            (private, TMUX, True),
+            (both, "mine\n", False),
+            (saved_again, "mine\n", True),
+        )
+        for edit, text, applied in cases:
+            with self.subTest(edit.__name__):
+                self.setUp()
+                self.install()
+                if edit in (update, both):  # The live file is the same as the update, until just after the dry run.
+                    self.commit({".tmux.conf": "new\n"})
+                    (self.live / ".tmux.conf").write_text("new\n")
+                if edit is saved_again:  # The first save changes nothing, so the dry run expects no switch.
+                    self.replace(".tmux.conf", TMUX)
+                seen: set[tuple[str, int]] = set()  # What programs read in ~ during the wait.
+
+                def busy(seen: Any = seen) -> bool:
+                    seen.add((self.read(".tmux.conf"), (self.home / ".tmux.conf").stat().st_mode & 0o777))
+                    return True
+
+                self.busy = busy
+                gather, trials, live = am._Pass.gather, [], self.live_now()
+
+                def gather_and_edit(work: Any, *args: Any, edit: Any = edit, gather: Any = gather, trials: Any = trials) -> Any:
+                    found = gather(work, *args)
+                    if work.dry:
+                        trials.append(1)
+                        if len(trials) == 1:
+                            edit()
+                    return found
+
+                with mock.patch.object(am._Pass, "gather", gather_and_edit):
+                    out = self.run_pass()
+                self.assertEqual((out.applied == self.git("rev-parse", "HEAD"), self.slept, len(trials)), (applied, am.GAP_WAIT, 2))
+                self.assertEqual((self.read(".tmux.conf"), self.saved(), self.live_now() != live), (text, {}, applied or edit is both))
+                self.assertEqual(seen, {(text, 0o600 if edit is private else 0o644)})
+
+    def test_nothing_is_moved_or_saved_before_the_wait(self) -> None:
+        self.install()
+        old = self.live.resolve() / ".tmux.conf"
+        self.commit({".tmux.conf": "new\n"})
+        self.run_pass()
+        old.write_text("mine\n")  # Conflicts with what is live now.
+        self.replace(".claude/CLAUDE.md", "my rules\n")
+        self.busy = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_pass()
+        self.assertEqual((self.saved(), (self.home / ".claude/CLAUDE.md").is_symlink()), ({}, False))
+        self.busy = lambda: False
+        self.run_pass()
+        self.assertEqual((self.saved(), self.read(".claude/CLAUDE.md")), ({".tmux.conf": "mine\n"}, "my rules\n"))
+
+    def test_a_running_sandbox_is_found_by_its_name(self) -> None:
+        proc = self.dir / "proc"
+        for name, comm in (("1", "systemd"), ("20", "not-bwrap"), ("self", "bwrap"), ("sys", None), ("31", None)):
+            (proc / name).mkdir(parents=True)
+            if comm:
+                (proc / name / "comm").write_text(f"{comm}\n")
+        self.assertFalse(IS_SANDBOX_RUNNING(proc))
+        (proc / "44").mkdir()
+        (proc / "44/comm").write_text("bwrap\n")
+        self.assertTrue(IS_SANDBOX_RUNNING(proc))
 
     # Status
     def test_status_reports_waiting_and_errors(self) -> None:
