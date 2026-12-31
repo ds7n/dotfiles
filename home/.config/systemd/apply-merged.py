@@ -504,11 +504,15 @@ def _is_sandbox_running(proc: Path = Path("/proc")) -> bool:
 
 def _wait_for_gap(seconds: float) -> bool:
     """Wait for a moment without a sandboxed command. Returns whether there was one."""
-    quiet, until = False, time.monotonic() + seconds
+    quiet_since, until = None, time.monotonic() + seconds
     while True:
-        # Twice in a row, because a sandbox looks at the links shortly before it starts.
-        before, quiet = quiet, not _is_sandbox_running()
-        if before and quiet:
+        # Twice, a full second apart, because a sandbox looks at the links shortly before it starts.
+        now = time.monotonic()
+        if _is_sandbox_running():
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = time.monotonic()
+        elif now - quiet_since >= 1:
             return True
         left = until - time.monotonic()
         if left <= 0:

@@ -1143,6 +1143,22 @@ class ApplyMerged(unittest.TestCase):
         self.assertEqual(self.read(".tmux.conf"), "new\n")
         self.assertNotIn("postponed", self.state())
 
+    def test_two_quiet_looks_count_only_a_full_second_apart(self) -> None:
+        # Each look takes a moment, so the last sleep before the 60 seconds are over is a short one.
+        for busy_looks, goes_live in ((58, True), (59, False)):
+            with self.subTest(busy_looks=busy_looks):
+                self.setUp()
+                self.install()
+                looks = [True] * busy_looks
+
+                def busy(looks: Any = looks) -> bool:
+                    self.now += 0.015625
+                    return bool(looks) and looks.pop()
+
+                self.busy = busy
+                sha = self.commit({".tmux.conf": "new\n"})
+                self.assertEqual(self.run_pass().applied, sha if goes_live else self.first)
+
     def test_an_update_is_postponed_while_a_sandboxed_command_runs(self) -> None:
         self.install()
         live = self.live_now()
