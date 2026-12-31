@@ -328,6 +328,33 @@ def _rename(folder: int, first: str, to: int, second: str, *, swap: bool = False
         raise OSError(code, os.strerror(code), first)
 
 
+def _identity(name: str, folder: int) -> tuple[int, str | None]:
+    """Tell a file from every other one, and from itself before it was changed."""
+    entry = _read(name, folder)
+    return os.stat(name, dir_fd=folder, follow_symlinks=False).st_ino, entry.mark if entry else None
+
+
+def _put_back(folder: int, to: int, name: str, placed: tuple[int, str | None]) -> str | None:
+    """Swap a file back into ``folder``. If others are saved there meanwhile, the newest one stays.
+
+    Args:
+        folder: Where the file came from.
+        to: Where it is now.
+        name: Its name in both.
+        placed: The identity of what was put in its place.
+
+    Returns:
+        The mark of what is in ``to`` afterwards.
+    """
+    newest = _identity(name, to)
+    while True:
+        _rename(folder, name, to, name, swap=True)
+        out = _identity(name, to)
+        if out == placed:  # Nothing was saved since the last swap, so the newest one is back.
+            return out[1]
+        placed, newest = newest, out
+
+
 @contextmanager
 def _parent(home: Path, rel: str, *, create: bool = False) -> Iterator[tuple[int, str]]:
     """Open the folder of a path in ~, and give it with the last name of the path.
@@ -581,15 +608,14 @@ class _Pass:
                 with _parent(self.cfg.home, rel) as (folder, name):
                     if swap:
                         out.symlink_to(link)
+                        placed = _identity(name, to)
                     _rename(folder, name, to, name, swap=swap)
                     if swap and self._is_unexpected(rel, _read(name, to)):
                         # Saved again just before it was moved: back at once, so the edit keeps working.
-                        _rename(folder, name, to, name, swap=True)
-                        if _kind(name, to) != stat.S_IFLNK:  # And once more in between: the newest one stays in ~.
-                            _rename(folder, name, to, name, swap=True)
-                            if older := _read(name, to):
-                                left[rel] = older.mark  # Replaced by the newer save, so it is no edit to take in.
-                                self.save()
+                        older = _put_back(folder, to, name, placed)
+                        if _kind(name, to) != stat.S_IFLNK:
+                            left[rel] = older  # A newer save replaced it, so it is no edit to take in.
+                            self.save()
             except (BlockedError, OSError) as error:
                 self.notes.append(f"~/{rel}: could not be moved: {error}")
             finally:

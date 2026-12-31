@@ -1240,13 +1240,19 @@ class ApplyMerged(unittest.TestCase):
 
     def test_an_edit_saved_just_before_the_move_stays_in_place_during_the_wait(self) -> None:
         # What is saved right before each swap of the file and its link, and what is seen in ~ from then on.
+        one, two, three, four = (("mine\n", 0o644), ("second\n", 0o644), ("third\n", 0o644), ("fourth\n", 0o644))
         cases = (
-            ("text", ["mine\n"], 0o644, False),
-            ("private", [TMUX], 0o600, False),
-            ("with an update", ["mine\n"], 0o644, True),
-            ("saved twice", ["mine\n", "newest\n"], 0o644, False),
+            ("text", [one], False),
+            ("private", [(TMUX, 0o600)], False),
+            ("with an update", [one], True),
+            ("twice", [one, two], False),
+            ("three times", [one, two, three], False),
+            ("three times, then private", [one, two, ("second\n", 0o600)], False),
+            ("three times with an update", [one, two, three], True),
+            ("four times", [one, two, three, four], False),
+            ("back to the first text", [one, two, one], False),
         )
-        for name, saves, mode, update in cases:
+        for name, saves, update in cases:
             with self.subTest(name):
                 self.setUp()
                 self.install()
@@ -1254,14 +1260,14 @@ class ApplyMerged(unittest.TestCase):
                     self.commit({".claude/CLAUDE.md": "new rules\n"})
                     (self.live / ".claude/CLAUDE.md").write_text("new rules\n")
                 self.replace(".tmux.conf", TMUX)  # Changes nothing, so the dry run expects no switch.
-                rename, left, seen, text = am._rename, list(saves), set(), saves[-1]
+                rename, left, seen = am._rename, list(saves), set()
+                text, mode = saves[-1]
 
-                def save_and_rename(
-                    *args: Any, swap: bool = False, rename: Any = rename, left: Any = left, mode: int = mode, update: bool = update
-                ) -> None:
+                def save_and_rename(*args: Any, swap: bool = False, rename: Any = rename, left: Any = left, update: bool = update) -> None:
                     if swap and left:
-                        self.replace(".tmux.conf", left.pop(0))
-                        (self.home / ".tmux.conf").chmod(mode)
+                        new_text, new_mode = left.pop(0)
+                        self.replace(".tmux.conf", new_text)
+                        (self.home / ".tmux.conf").chmod(new_mode)
                         if update:
                             (self.live / ".claude/CLAUDE.md").write_text("rules\n")
                     rename(*args, swap=swap)
@@ -1278,7 +1284,8 @@ class ApplyMerged(unittest.TestCase):
                 self.assertEqual(((self.live / ".tmux.conf").read_text(), self.read(".tmux.conf")), (text, text))
                 self.assertEqual((self.live / ".tmux.conf").stat().st_mode & 0o777, mode)
                 self.assertTrue((self.home / ".tmux.conf").is_symlink())
-                self.assertEqual([copy for copy in self.saved().values() if copy not in saves], [])
+                self.run_pass()  # Nor does an older save come back later.
+                self.assertEqual((self.read(".tmux.conf"), self.saved()), (text, {}))
 
     def test_an_edit_saved_over_a_link_while_waiting_goes_live_in_that_pass(self) -> None:
         self.install()
