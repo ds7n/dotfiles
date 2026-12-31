@@ -89,8 +89,13 @@ runs "$(run 1 success),$(run 2 '')"
 expect 2 "found: in_progress" feat/x "$M"
 pr other; runs "$(run 1 success)"
 expect 0 "" feat/x "$M -R o/r"
+# So does its title: a later plain pass on the same head merges, an earlier one does not help.
+pr; runs "$(run 1 success "$HUMAN"),$(run 2 success)"
+expect 0 "" feat/x "$M"
+runs "$(run 1 success),$(run 2 success "$HUMAN")"
+expect 2 "the user merges this PR" feat/x "$M"
 # A PR for the user: only their approval, as the reviewer reports it, lets an agent merge.
-pr needs-human
+pr needs-human; runs "$(run 1 success)"
 expect 2 "does not say that the user approved it" feat/x "$M"
 runs "$(run 1 success "$APPROVED")"
 expect 0 "" feat/x "$M"
