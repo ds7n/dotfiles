@@ -266,10 +266,10 @@ def _asking_seldom(state: dict[str, Any], approve: Approver) -> Approver:
         if last.get("sha") == sha and 0 <= time.time() - last["at"] < ASK_AGAIN:
             return False, last["why"]
         good, why = approve(cfg, sha)
-        if good or why == NO_PULL:
-            state.pop("refused", None)
-        else:
+        if not good and why != NO_PULL:
             state["refused"] = {"sha": sha, "at": time.time(), "why": why}
+        elif last.get("sha") == sha:  # Not the no to a later commit, behind an approved one that has to wait.
+            state.pop("refused", None)
         return good, why
 
     return ask

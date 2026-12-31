@@ -528,6 +528,26 @@ class ApplyMerged(unittest.TestCase):
             self.assertEqual(am.run_pass(self.cfg, refuse, reload=self.systemctl).why, am.NO_PULL)
         self.assertEqual(asked, [first, second, second])
 
+    def test_a_yes_to_an_earlier_commit_that_has_to_wait_keeps_the_no_to_a_later_one(self) -> None:
+        self.install()
+        good = self.commit({".tmux.conf": "good\n"})
+        bad = self.commit({".claude/CLAUDE.md": "agent\n"})
+        self.refused.add(bad)
+        asked: list[str] = []
+
+        def approve(cfg: Any, sha: str) -> tuple[bool, str]:
+            asked.append(sha)
+            return self.approve(cfg, sha)
+
+        self.busy = lambda: True
+        for _ in range(2):
+            out = am.run_pass(self.cfg, approve, reload=self.systemctl)
+            self.assertEqual((out.applied, out.waiting), (self.first, bad))
+        self.assertEqual(asked, [good, bad, good])
+        self.busy = lambda: False
+        self.assertEqual(am.run_pass(self.cfg, approve, reload=self.systemctl).applied, good)
+        self.assertEqual(asked, [good, bad, good, good])
+
     def test_who_merged_decides(self) -> None:
         sha = "b" * 40
         pull = {"number": 7, "merge_commit_sha": sha, "merged_at": "2026-12-27"}
