@@ -47,7 +47,7 @@ common words (server, main, test, github.com, …) are excluded to cut noise.
 **Never-allowed terms**, from `~/.config/privacy-audit/terms` (one per line, `#` for
 comments). Any hit is a real leak, never benign. They match inside longer words, so a
 domain also catches its subdomains, and they are searched in files, history, commit and
-tag messages, and author identities. The file is private to the machine: never copy it,
+tag messages, author identities, and branch and tag names. The file is private to the machine: never copy it,
 or a term from it, into a repo, a commit message or a PR. If the scan warns that the
 file is missing, say so in the report.
 
@@ -80,7 +80,7 @@ gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.
 Then search them locally (never send a term to GitHub's search):
 
 ```bash
-grep -inFf <(grep -vE '^[[:space:]]*(#|$)' ~/.config/privacy-audit/terms) "$TMPDIR"/text-*
+grep -inFf <(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^(#|$)/d' ~/.config/privacy-audit/terms) "$TMPDIR"/text-*
 ```
 
 Editing a PR keeps the old text in its edit history until it is deleted there. After a

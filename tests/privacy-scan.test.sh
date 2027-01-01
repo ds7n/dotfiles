@@ -75,6 +75,45 @@ git rm -q f
 commit "remove"
 check "deleted file, term with regex characters" "$HISTORY" "f:1:value odd[1]term"
 
+new_repo subfolder
+echo "secret-lab.example" > f
+git add f
+commit "add"
+mkdir empty
+cd empty
+check "whole tree is searched from a subfolder" "$TREE" "f:1:secret-lab.example"
+check "whole history is searched from a subfolder" "$HISTORY" "f:1:secret-lab.example"
+
+new_repo report
+echo "secret-lab.example privacy-audit-report.md" > f
+echo "secret-lab.example" > privacy-audit-report.md
+check "a line that mentions the report file still counts" "$TREE" "f:1:secret-lab.example privacy-audit-report.md"
+if section "$TREE" | grep '^privacy-audit-report.md:'; then
+  echo "FAIL the report file itself is skipped"; fails=$((fails + 1))
+else
+  echo "ok   the report file itself is skipped"
+fi
+
+new_repo labels
+git tag -a v1 -m "harmless"
+printf 'commit\ntag v1\n%s\n' "$(git rev-parse --short HEAD)" > "$TMP/label-terms"
+PRIVACY_TERMS_FILE="$TMP/label-terms" check_none "location labels are not matched"
+
+new_repo refname
+git branch fix/secret-lab.example
+check "branch name" "$MESSAGES" "ref name: refs/heads/fix/secret-lab.example"
+
+# The documented search of GitHub text must read the terms file the way the scanner does.
+skill="$(dirname "$SCAN")/SKILL.md"
+search="$(grep -F 'grep -inFf <(' "$skill" | sed "s#~/.config/privacy-audit/terms#$PRIVACY_TERMS_FILE#")"
+mkdir "$TMP/text"
+printf 'fine\nsee secret-lab.example\n' > "$TMP/text/text-1"
+if [ "$(TMPDIR="$TMP/text" bash -c "$search")" = "2:see secret-lab.example" ]; then
+  echo "ok   documented GitHub text search finds a padded term"
+else
+  echo "FAIL documented GitHub text search finds a padded term"; fails=$((fails + 1))
+fi
+
 new_repo missing
 commit "secret-lab.example"
 export PRIVACY_TERMS_FILE="$TMP/none"

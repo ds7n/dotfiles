@@ -88,13 +88,22 @@ PERSONAL_RE=""
 # Never-allowed terms: no word bounds and no stop list, so a domain also matches its subdomains.
 TERMS_FILE="${PRIVACY_TERMS_FILE:-$HOME/.config/privacy-audit/terms}"
 NEVER_RE=""
+NEVER_TERMS=""                          # the same terms as plain text, one per line
 if [ -r "$TERMS_FILE" ]; then
   while IFS= read -r t || [ -n "$t" ]; do
     t="$(printf '%s' "$t" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     case "$t" in ''|'#'*) continue ;; esac
     esc="$(printf '%s' "$t" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
     NEVER_RE="${NEVER_RE:+$NEVER_RE|}$esc"
+    NEVER_TERMS="$NEVER_TERMS$t"$'\n'
   done < "$TERMS_FILE"
+fi
+
+# Scan the whole repo even when started in a subfolder: git grep only looks below the
+# current folder. A bare repo has no top level and needs no cd.
+root="$(git rev-parse --show-toplevel 2>/dev/null)"
+if [ -n "$root" ]; then
+  cd "$root" || exit 2
 fi
 
 # ---------------------------------------------------------------------------
@@ -111,7 +120,7 @@ FOUND=0
 scan_tree() {
   local cat="$1" re="$2" out
   [ -n "$re" ] || return 0
-  out="$(git grep -I -n -E -i --untracked -e "$re" -- . 2>/dev/null | grep -vF 'privacy-audit-report.md' | head -100)"
+  out="$(git grep -I -n -E -i --untracked -e "$re" -- . ':(exclude,glob)**/privacy-audit-report.md' 2>/dev/null | head -100)"
   if [ -n "$out" ]; then
     FOUND=1
     printf '\n## %s, working tree\n%s\n' "$cat" "$out"
@@ -131,15 +140,23 @@ scan_history() {
   fi
 }
 
-# scan_messages CATEGORY REGEX: commit messages and identities, and tag messages
+# scan_messages CATEGORY TERMS: commit messages and identities, tag messages, ref names.
+# TERMS is plain text, one per line. Only the text itself is matched, not the label that
+# says where it came from.
 scan_messages() {
-  local cat="$1" re="$2" out
-  [ -n "$re" ] || return 0
+  local cat="$1" out
+  [ -n "$2" ] || return 0
   out="$({
     git log --all --format='%x01commit %h%n%an <%ae>%n%cn <%ce>%n%B'
+    git for-each-ref --format='%01ref name%0a%(refname)'
     git for-each-ref refs/tags --format='%01tag %(refname:short)%0a%(taggername) %(taggeremail)%0a%(contents)'
-  } 2>/dev/null | awk '/^\001/ {where = substr($0, 2); next} {print where ": " $0}' \
-    | grep -a -E -i -e "$re" | sort -u | head -60)"
+  } 2>/dev/null | TERMS="$2" awk '
+      BEGIN { n = split(tolower(ENVIRON["TERMS"]), terms, "\n") }
+      /^\001/ { where = substr($0, 2); next }
+      { text = tolower($0)
+        for (i = 1; i <= n; i++)
+          if (terms[i] != "" && index(text, terms[i])) { print where ": " $0; next } }' \
+    | sort -u | head -60)"
   if [ -n "$out" ]; then
     FOUND=1
     printf '\n## %s, commit and tag messages\n%s\n' "$cat" "$out"
@@ -164,7 +181,7 @@ printf '%s\n' "$ids"
 # 4. Run all scans (working tree + history).
 scan_tree "NEVER-ALLOWED terms" "$NEVER_RE"
 scan_history "NEVER-ALLOWED terms" "$NEVER_RE"
-scan_messages "NEVER-ALLOWED terms" "$NEVER_RE"
+scan_messages "NEVER-ALLOWED terms" "$NEVER_TERMS"
 for pair in "Personal/local terms|$PERSONAL_RE" \
             "Filesystem paths|$PATH_RE" \
             "Private IP addresses|$IP_RE" \
