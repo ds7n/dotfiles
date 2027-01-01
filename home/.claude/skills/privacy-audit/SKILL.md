@@ -46,8 +46,8 @@ common words (server, main, test, github.com, …) are excluded to cut noise.
 
 **Never-allowed terms**, from `~/.config/privacy-audit/terms` (one per line, `#` for
 comments). Any hit is a real leak, never benign. They match inside longer words, so a
-domain also catches its subdomains, and they are searched in files, history, commit and
-tag messages, author identities, and branch and tag names. The file is private to the machine: never copy it,
+domain also catches its subdomains, and they are searched in files (binary ones too),
+history, commit and tag messages, author identities, and branch, tag and file names. The file is private to the machine: never copy it,
 or a term from it, into a repo, a commit message or a PR. If the scan warns that the
 file is missing, say so in the report.
 
@@ -72,15 +72,15 @@ The scan cannot see PR and issue text, which is as public as the code. For a rep
 GitHub, download each of these with its own `gh` command:
 
 ```bash
-gh api -X GET repos/OWNER/REPO/issues -f state=all -f per_page=100 --paginate --jq '.[].title, .[].body' > "$TMPDIR/text-1"
-gh api -X GET repos/OWNER/REPO/issues/comments -f per_page=100 --paginate --jq '.[].body' > "$TMPDIR/text-2"
-gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.[].body' > "$TMPDIR/text-3"
+gh api -X GET repos/OWNER/REPO/issues -f state=all -f per_page=100 --paginate --jq '.[].title, .[].body' > "${TMPDIR:-/tmp}/text-1"
+gh api -X GET repos/OWNER/REPO/issues/comments -f per_page=100 --paginate --jq '.[].body' > "${TMPDIR:-/tmp}/text-2"
+gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.[].body' > "${TMPDIR:-/tmp}/text-3"
 ```
 
 Then search them locally (never send a term to GitHub's search):
 
 ```bash
-grep -inFf <(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^(#|$)/d' ~/.config/privacy-audit/terms) "$TMPDIR"/text-*
+grep -inFf <(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^(#|$)/d' ~/.config/privacy-audit/terms) "${TMPDIR:-/tmp}"/text-*
 ```
 
 Editing a PR keeps the old text in its edit history until it is deleted there. After a

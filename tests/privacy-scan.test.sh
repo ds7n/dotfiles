@@ -44,6 +44,7 @@ check_none() {
 MESSAGES="NEVER-ALLOWED terms, commit and tag messages"
 TREE="NEVER-ALLOWED terms, working tree"
 HISTORY="NEVER-ALLOWED terms, git HISTORY"
+NAMES="NEVER-ALLOWED terms, branch, tag and file names"
 
 new_repo clean
 echo "secret-labXexample odd1term a comment" > f
@@ -101,7 +102,32 @@ PRIVACY_TERMS_FILE="$TMP/label-terms" check_none "location labels are not matche
 
 new_repo refname
 git branch fix/secret-lab.example
-check "branch name" "$MESSAGES" "ref name: refs/heads/fix/secret-lab.example"
+check "branch name" "$NAMES" "refs/heads/fix/secret-lab.example"
+
+new_repo filename
+echo "harmless" > secret-lab.example.conf
+check "untracked file name" "$NAMES" "secret-lab.example.conf"
+git add .
+commit "add"
+git mv secret-lab.example.conf fine.conf
+commit "rename"
+check "old file name in history" "$NAMES" "secret-lab.example.conf"
+
+new_repo binary
+printf '\377\376secret-lab.example\000rest' > f
+check "untracked binary file" "$TREE" "Binary file f matches"
+git add f
+commit "add"
+blob="$(git rev-parse HEAD)"
+git rm -q f
+commit "remove"
+check "deleted binary file" "$HISTORY" "Binary file $blob:f matches"
+
+new_repo control
+commit "$(printf 'subject\n\n\001secret-lab.example in a body')"
+git tag -a v2 -m "$(printf 'subject\n\n\001secret-lab.example in a tag')"
+check "commit line that starts with a control byte" "$MESSAGES" "secret-lab.example in a body"
+check "tag line that starts with a control byte" "$MESSAGES" "secret-lab.example in a tag"
 
 # The documented search of GitHub text must read the terms file the way the scanner does.
 skill="$(dirname "$SCAN")/SKILL.md"
@@ -112,6 +138,16 @@ if [ "$(TMPDIR="$TMP/text" bash -c "$search")" = "2:see secret-lab.example" ]; t
   echo "ok   documented GitHub text search finds a padded term"
 else
   echo "FAIL documented GitHub text search finds a padded term"; fails=$((fails + 1))
+fi
+
+# Each documented gh command runs in its own shell, where TMPDIR may be unset.
+paths="$(grep -oE '"[^" ]*TMPDIR[^ ]*' "$skill" | while read -r word; do
+  env -u TMPDIR bash -c "set -f; echo $word"
+done)"
+if [ "$paths" = $'/tmp/text-1\n/tmp/text-2\n/tmp/text-3\n/tmp/text-*' ]; then
+  echo "ok   documented commands work without TMPDIR"
+else
+  echo "FAIL documented commands work without TMPDIR: $paths"; fails=$((fails + 1))
 fi
 
 new_repo missing

@@ -16,7 +16,8 @@
 #   - git remote hosts, `hostname`
 # Terms that must never appear in any repo come from a private file on this machine (one
 # per line, # for comments): $PRIVACY_TERMS_FILE, default ~/.config/privacy-audit/terms.
-# They match inside longer words too, and in commit and tag messages and identities.
+# They match inside longer words too, and in binary files, commit and tag messages,
+# identities, and branch, tag and file names.
 # Plus a fixed pattern library: home/abs paths, RFC1918 + link-local IPs,
 # secrets/keys/tokens, .env files, and email addresses.
 
@@ -116,11 +117,14 @@ EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 
 FOUND=0
 
-# scan_tree CATEGORY REGEX  — working tree (tracked + untracked, skip ignored)
+# scan_tree CATEGORY REGEX [-a]: working tree (tracked + untracked, skip ignored).
+# With -a, binary files are searched too and a hit names only the file.
 scan_tree() {
   local cat="$1" re="$2" out
+  local -a skip=(-I)
+  [ "${3:-}" = -a ] && skip=()
   [ -n "$re" ] || return 0
-  out="$(git grep -I -n -E -i --untracked -e "$re" -- . ':(exclude,glob)**/privacy-audit-report.md' 2>/dev/null | head -100)"
+  out="$(git grep "${skip[@]}" -n -E -i --untracked -e "$re" -- . ':(exclude,glob)**/privacy-audit-report.md' 2>/dev/null | head -100)"
   if [ -n "$out" ]; then
     FOUND=1
     printf '\n## %s, working tree\n%s\n' "$cat" "$out"
@@ -128,11 +132,15 @@ scan_tree() {
   fi
 }
 
-# scan_history CATEGORY REGEX — every blob across all refs
+# scan_history CATEGORY REGEX [-a]: every blob across all refs; -a as above
 scan_history() {
   local cat="$1" re="$2" out
+  local -a skip=(-I)
+  [ "${3:-}" = -a ] && skip=()
   [ -n "$re" ] || return 0
-  out="$(git grep -I -n -E -i -e "$re" $(git rev-list --all 2>/dev/null) 2>/dev/null | head -60)"
+  # xargs: a long history would not fit on one command line, and would look clean.
+  out="$(git rev-list --all 2>/dev/null \
+    | xargs -r git grep "${skip[@]}" -n -E -i -e "$re" 2>/dev/null | head -60)"
   if [ -n "$out" ]; then
     FOUND=1
     printf '\n## %s, git HISTORY\n%s\n' "$cat" "$out"
@@ -140,26 +148,53 @@ scan_history() {
   fi
 }
 
-# scan_messages CATEGORY TERMS: commit messages and identities, tag messages, ref names.
-# TERMS is plain text, one per line. Only the text itself is matched, not the label that
-# says where it came from.
+# match_records TERMS: read NUL-ended records, print the lines that contain a term.
+# The first line of a record says where it came from and is not matched. Git text cannot
+# contain a NUL, so no message can pass itself off as the start of a record.
+match_records() {
+  local rec where text line term
+  local -a terms
+  mapfile -t terms <<< "${1,,}"
+  while IFS= read -r -d '' rec; do
+    rec="${rec#$'\n'}"
+    where="${rec%%$'\n'*}"
+    text="${rec#*$'\n'}"
+    for term in "${terms[@]}"; do
+      [ -n "$term" ] && [[ "${text,,}" == *"$term"* ]] || continue
+      while IFS= read -r line; do
+        [[ "${line,,}" == *"$term"* ]] && printf '%s: %s\n' "$where" "$line"
+      done <<< "$text"
+    done
+  done
+}
+
+# scan_messages CATEGORY TERMS: commit messages and identities, and tag messages.
+# TERMS is plain text, one per line.
 scan_messages() {
   local cat="$1" out
   [ -n "$2" ] || return 0
   out="$({
-    git log --all --format='%x01commit %h%n%an <%ae>%n%cn <%ce>%n%B'
-    git for-each-ref --format='%01ref name%0a%(refname)'
-    git for-each-ref refs/tags --format='%01tag %(refname:short)%0a%(taggername) %(taggeremail)%0a%(contents)'
-  } 2>/dev/null | TERMS="$2" awk '
-      BEGIN { n = split(tolower(ENVIRON["TERMS"]), terms, "\n") }
-      /^\001/ { where = substr($0, 2); next }
-      { text = tolower($0)
-        for (i = 1; i <= n; i++)
-          if (terms[i] != "" && index(text, terms[i])) { print where ": " $0; next } }' \
-    | sort -u | head -60)"
+    git log --all --format='commit %h%n%an <%ae>%n%cn <%ce>%n%B%x00'
+    git for-each-ref refs/tags --format='tag %(refname:short)%0a%(taggername) %(taggeremail)%0a%(contents)%00'
+  } 2>/dev/null | match_records "$2" | sort -u | head -60)"
   if [ -n "$out" ]; then
     FOUND=1
     printf '\n## %s, commit and tag messages\n%s\n' "$cat" "$out"
+  fi
+}
+
+# scan_names CATEGORY REGEX: branch, tag and file names, now and in history
+scan_names() {
+  local cat="$1" re="$2" out
+  [ -n "$re" ] || return 0
+  out="$({
+    git for-each-ref --format='%(refname)'
+    git -c core.quotePath=false ls-files --cached --others --exclude-standard
+    git -c core.quotePath=false log --all -m --no-renames --name-only --format=
+  } 2>/dev/null | grep -a -E -i -e "$re" | sort -u | head -60)"
+  if [ -n "$out" ]; then
+    FOUND=1
+    printf '\n## %s, branch, tag and file names\n%s\n' "$cat" "$out"
   fi
 }
 
@@ -179,9 +214,10 @@ echo "## Commit identities in history"
 printf '%s\n' "$ids"
 
 # 4. Run all scans (working tree + history).
-scan_tree "NEVER-ALLOWED terms" "$NEVER_RE"
-scan_history "NEVER-ALLOWED terms" "$NEVER_RE"
+scan_tree "NEVER-ALLOWED terms" "$NEVER_RE" -a
+scan_history "NEVER-ALLOWED terms" "$NEVER_RE" -a
 scan_messages "NEVER-ALLOWED terms" "$NEVER_TERMS"
+scan_names "NEVER-ALLOWED terms" "$NEVER_RE"
 for pair in "Personal/local terms|$PERSONAL_RE" \
             "Filesystem paths|$PATH_RE" \
             "Private IP addresses|$IP_RE" \
