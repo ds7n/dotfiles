@@ -161,14 +161,17 @@ committed. Do not report them as failed commits.
    flagged, and surface it. A real secret means the hook did its job; a false
    positive is the user's call, not something to route around under task pressure.
 
-3. **Push (host-aware).** Determine the tracking remote's host via
-   `git remote get-url`.
-   - **Own infra** (any host that is not `github.com` or `gitlab.com`, e.g.
-     self-hosted Forgejo): push automatically if the branch already tracks a
-     remote, including `main`. WIP is fine (this is the off-site backup path).
-   - **GitHub / GitLab**: do NOT auto-push; offer it, and flag that it may trigger
-     CI or be visible to collaborators. Never push their `main`/`master` without
-     confirmation.
+3. **Push (GitHub only).** List every push URL of the remote with
+   `git remote get-url --push --all <remote>`: git pushes to all of them. Each rule
+   below must hold for every URL listed. If any is Forgejo, do not push; report it.
+   - **Feature branch that already tracks a branch on GitHub, in a repo the user
+     owns**: push automatically, WIP included.
+   - **`main`/`master`**: never push; work lands through a PR (`~/.claude/github.md`
+     section 3).
+   - **Forgejo**: never push. It is a backup mirror that copies from GitHub. If it
+     is the only remote, commit locally and report that the repo is not on GitHub
+     yet, so its new commits have no backup.
+   - **Any other host, or a repo the user does not own**: do not push; offer it.
    - **No upstream**: offer, do not auto-create one with `-u`.
    - **Always**: fetch and confirm the push is fast-forward first; if the branch
      has diverged, STOP and surface it. Never use `--force`/`--force-with-lease`.

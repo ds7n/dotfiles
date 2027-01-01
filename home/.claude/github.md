@@ -2,6 +2,8 @@
 
 Read when creating or configuring a GitHub repo, or before pushing or opening a PR. GitHub has no account-wide defaults, so every new repo needs steps 1 and 2. They change repo settings (admin): queue them for the user as ready-to-run commands, never run them yourself. Step 3 is the agent's own PR flow.
 
+GitHub is the main host for every repo: branches, PRs, CI, tags and releases all go there, and `origin` is GitHub. Forgejo is only a backup mirror that copies from GitHub. Never push to it or open anything on it; where a checkout has a `forgejo` remote, its push URL is disabled on purpose. A repo whose only remote is Forgejo is not on GitHub yet: report that instead of pushing.
+
 ## 1. Repo settings (every repo)
 
 - Squash merge only (merge commits and rebase merges off).
