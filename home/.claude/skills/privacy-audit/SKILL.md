@@ -33,7 +33,8 @@ Run the read-only detector from inside the target repo:
 ~/.claude/skills/privacy-audit/scan.sh [extra_term ...]
 ```
 
-It modifies nothing. Exit code 1 = findings, 0 = clean. Extra args add
+It modifies nothing. Exit code 1 = findings, 0 = clean, 2 = part of it
+could not be searched, so never call that clean. Extra args add
 case-insensitive personal terms (e.g. a prior employer, a real name not in
 git config). The report quotes what it finds, so to triage it from a file, save it in a
 folder only you can read: `mktemp -d` prints one, then `scan.sh > DIR/privacy.txt`.
@@ -46,11 +47,14 @@ ancestor components, git remote hosts, `hostname`. The repo/project name and
 common words (server, main, test, github.com, …) are excluded to cut noise.
 
 **Never-allowed terms**, from `~/.config/privacy-audit/terms` (one per line, `#` for
-comments). Any hit is a real leak, never benign. They match inside longer words, so a
-domain also catches its subdomains, and they are searched in files (binary ones too),
-history, commit and tag messages, author identities, and branch, tag and file names. The file is private to the machine: never copy it,
-or a term from it, into a repo, a commit message or a PR. If the scan warns that the
-file is missing, say so in the report.
+comments). Any hit is a real leak, never benign. They match in any case and inside longer
+words, so a domain also catches its subdomains. `find_terms.py` reads every object git can
+reach (file contents, link targets, file names, commits, tags), the working tree, and branch
+and tag names. It does not look inside archives or other encoded files. To see which commits
+hold a blob it lists: `git log --all --find-object=ID`; for a file name: `git log --all -- NAME`.
+
+The terms file is private to the machine: never copy it, or a term from it, into a repo, a
+commit message or a PR. If the scan warns that the file is missing, say so in the report.
 
 **Fixed pattern library** (same for everyone):
 
@@ -82,7 +86,7 @@ gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.
 Then search them locally (never send a term to GitHub's search):
 
 ```bash
-grep -inFf <(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^(#|$)/d' ~/.config/privacy-audit/terms) "DIR"/text-*
+~/.claude/skills/privacy-audit/find_terms.py "DIR"/text-*
 ```
 
 Delete that folder afterwards.

@@ -3,7 +3,7 @@
 # data in a git repo's working tree AND full git history.
 #
 # It NEVER modifies files, refs, or history. Output is a categorized report on
-# stdout; exit code 1 if any findings, 0 if clean.
+# stdout; exit code 1 if any findings, 0 if clean, 2 if something could not be searched.
 #
 # Usage:
 #   scan.sh [extra_term ...]
@@ -16,12 +16,13 @@
 #   - git remote hosts, `hostname`
 # Terms that must never appear in any repo come from a private file on this machine (one
 # per line, # for comments): $PRIVACY_TERMS_FILE, default ~/.config/privacy-audit/terms.
-# They match inside longer words too, and in binary files, commit and tag messages,
-# identities, and branch, tag and file names.
+# find_terms.py, next to this script, searches for them in everything git holds.
 # Plus a fixed pattern library: home/abs paths, RFC1918 + link-local IPs,
 # secrets/keys/tokens, .env files, and email addresses.
 
 set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
   echo "privacy-audit: not inside a git repository" >&2
@@ -86,20 +87,6 @@ done
 PERSONAL_RE=""
 [ -n "$PERSONAL_ALT" ] && PERSONAL_RE="\\b(${PERSONAL_ALT})\\b"
 
-# Never-allowed terms: no word bounds and no stop list, so a domain also matches its subdomains.
-TERMS_FILE="${PRIVACY_TERMS_FILE:-$HOME/.config/privacy-audit/terms}"
-NEVER_RE=""
-NEVER_TERMS=""                          # the same terms as plain text, one per line
-if [ -r "$TERMS_FILE" ]; then
-  while IFS= read -r t || [ -n "$t" ]; do
-    t="$(printf '%s' "$t" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-    case "$t" in ''|'#'*) continue ;; esac
-    esc="$(printf '%s' "$t" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
-    NEVER_RE="${NEVER_RE:+$NEVER_RE|}$esc"
-    NEVER_TERMS="$NEVER_TERMS$t"$'\n'
-  done < "$TERMS_FILE"
-fi
-
 # Scan the whole repo even when started in a subfolder: git grep only looks below the
 # current folder. A bare repo has no top level and needs no cd.
 root="$(git rev-parse --show-toplevel 2>/dev/null)"
@@ -117,14 +104,11 @@ EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 
 FOUND=0
 
-# scan_tree CATEGORY REGEX [-a]: working tree (tracked + untracked, skip ignored).
-# With -a, binary files are searched too and a hit names only the file.
+# scan_tree CATEGORY REGEX: working tree (tracked + untracked, skip ignored)
 scan_tree() {
   local cat="$1" re="$2" out
-  local -a skip=(-I)
-  [ "${3:-}" = -a ] && skip=()
   [ -n "$re" ] || return 0
-  out="$(git grep "${skip[@]}" -n -E -i --untracked -e "$re" -- . ':(exclude,glob)**/privacy-audit-report.md' 2>/dev/null | head -100)"
+  out="$(git grep -I -n -E -i --untracked -e "$re" -- . ':(exclude,glob)**/privacy-audit-report.md' 2>/dev/null | head -100)"
   if [ -n "$out" ]; then
     FOUND=1
     printf '\n## %s, working tree\n%s\n' "$cat" "$out"
@@ -132,15 +116,13 @@ scan_tree() {
   fi
 }
 
-# scan_history CATEGORY REGEX [-a]: every blob across all refs; -a as above
+# scan_history CATEGORY REGEX: every blob across all refs
 scan_history() {
   local cat="$1" re="$2" out
-  local -a skip=(-I)
-  [ "${3:-}" = -a ] && skip=()
   [ -n "$re" ] || return 0
   # xargs: a long history would not fit on one command line, and would look clean.
   out="$(git rev-list --all 2>/dev/null \
-    | xargs -r git grep "${skip[@]}" -n -E -i -e "$re" 2>/dev/null | head -60)"
+    | xargs -r git grep -I -n -E -i -e "$re" 2>/dev/null | head -60)"
   if [ -n "$out" ]; then
     FOUND=1
     printf '\n## %s, git HISTORY\n%s\n' "$cat" "$out"
@@ -148,82 +130,9 @@ scan_history() {
   fi
 }
 
-# match_records TERMS: read NUL-ended records, print the lines that contain a term.
-# The first line of a record says where it came from and is not matched. Git text cannot
-# contain a NUL, so no message can pass itself off as the start of a record.
-match_records() {
-  local rec where text line term
-  local -a terms
-  mapfile -t terms <<< "${1,,}"
-  while IFS= read -r -d '' rec; do
-    rec="${rec#$'\n'}"
-    where="${rec%%$'\n'*}"
-    text="${rec#*$'\n'}"
-    for term in "${terms[@]}"; do
-      [ -n "$term" ] && [[ "${text,,}" == *"$term"* ]] || continue
-      while IFS= read -r line; do
-        [[ "${line,,}" == *"$term"* ]] && printf '%s: %s\n' "$where" "$line"
-      done <<< "$text"
-    done
-  done
-}
-
-# scan_messages CATEGORY TERMS: commit messages and identities, and tag messages.
-# TERMS is plain text, one per line.
-scan_messages() {
-  local cat="$1" out
-  [ -n "$2" ] || return 0
-  out="$({
-    git log --all --format='commit %h%n%an <%ae>%n%cn <%ce>%n%B%x00'
-    git for-each-ref refs/tags --format='tag %(refname:short)%0a%(taggername) %(taggeremail)%0a%(contents)%00'
-  } 2>/dev/null | match_records "$2" | sort -u | head -60)"
-  if [ -n "$out" ]; then
-    FOUND=1
-    printf '\n## %s, commit and tag messages\n%s\n' "$cat" "$out"
-  fi
-}
-
-# remote_branches: names of remote branches, without the remote's own name, which may have slashes.
-# Skips symbolic refs such as origin/HEAD: they are not branches.
-remote_branches() {
-  local ref symref remote best
-  while IFS=' ' read -r ref symref; do
-    [ -z "$symref" ] || continue
-    ref="${ref#refs/remotes/}"
-    best="${ref%%/*}"                     # refs left by a remote that is gone
-    while IFS= read -r remote; do
-      case "$ref" in "$remote"/*) [ "${#remote}" -le "${#best}" ] || best="$remote" ;; esac
-    done < <(git remote)
-    printf '%s\n' "${ref#"$best"/}"
-  done < <(git for-each-ref --format='%(refname) %(symref)' refs/remotes)
-}
-
-# scan_names CATEGORY REGEX: branch, tag and file names, now and in history.
-# -z: without it git escapes quotes and backslashes in names, which would hide a term.
-scan_names() {
-  local cat="$1" re="$2" out
-  [ -n "$re" ] || return 0
-  out="$({
-    git for-each-ref --format='%(refname:lstrip=2)' refs/heads refs/tags
-    remote_branches
-    git ls-files -z --cached --others --exclude-standard | tr '\0' '\n'
-    git log --all -m --no-renames --name-only -z --format= | tr '\0' '\n'
-  } 2>/dev/null | grep -a -E -i -e "$re" | sort -u | head -60)"
-  if [ -n "$out" ]; then
-    FOUND=1
-    printf '\n## %s, branch, tag and file names\n%s\n' "$cat" "$out"
-  fi
-}
-
 echo "# privacy-audit report"
 echo
 echo "Derived personal/local terms searched: ${PERSONAL_ALT:-<none>}"
-if [ -n "$NEVER_RE" ]; then
-  # Only the number: a report may end up in a file that others can read.
-  echo "Never-allowed terms searched: $(grep -c . <<<"$NEVER_TERMS")"
-else
-  echo "WARNING: no never-allowed terms: $TERMS_FILE is missing or empty"
-fi
 
 # 3. Commit-identity check (history-only signal).
 ids="$(git log --all --format='%an <%ae>%n%cn <%ce>' 2>/dev/null | sort -u)"
@@ -232,10 +141,14 @@ echo "## Commit identities in history"
 printf '%s\n' "$ids"
 
 # 4. Run all scans (working tree + history).
-scan_tree "NEVER-ALLOWED terms" "$NEVER_RE" -a
-scan_history "NEVER-ALLOWED terms" "$NEVER_RE" -a
-scan_messages "NEVER-ALLOWED terms" "$NEVER_TERMS"
-scan_names "NEVER-ALLOWED terms" "$NEVER_RE"
+INCOMPLETE=0
+echo
+python3 -I -B "$HERE/find_terms.py"
+case $? in
+  0) ;;
+  1) FOUND=1 ;;
+  *) INCOMPLETE=1 ;;
+esac
 for pair in "Personal/local terms|$PERSONAL_RE" \
             "Filesystem paths|$PATH_RE" \
             "Private IP addresses|$IP_RE" \
@@ -258,7 +171,10 @@ if [ -n "$env_tree$env_hist" ]; then
 fi
 
 echo
-if [ "$FOUND" -eq 0 ]; then
+if [ "$INCOMPLETE" -ne 0 ]; then
+  echo "RESULT: incomplete, see the warnings above. Anything listed is real, but more may be hidden."
+  exit 2
+elif [ "$FOUND" -eq 0 ]; then
   echo "RESULT: clean — no personal/private/local data found in tree or history."
   exit 0
 else
