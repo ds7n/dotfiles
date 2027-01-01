@@ -161,7 +161,9 @@ committed. Do not report them as failed commits.
    flagged, and surface it. A real secret means the hook did its job; a false
    positive is the user's call, not something to route around under task pressure.
 
-3. **Push (GitHub only).** Check the remote with `git remote get-url --push`.
+3. **Push (GitHub only).** List every push URL of the remote with
+   `git remote get-url --push --all <remote>`: git pushes to all of them. Each rule
+   below must hold for every URL listed. If any is Forgejo, do not push; report it.
    - **Feature branch that already tracks a branch on GitHub, in a repo the user
      owns**: push automatically, WIP included.
    - **`main`/`master`**: never push; work lands through a PR (`~/.claude/github.md`
