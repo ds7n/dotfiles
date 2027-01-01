@@ -44,6 +44,13 @@ git config). Pipe to a file to triage: `scan.sh > /tmp/privacy.txt`.
 ancestor components, git remote hosts, `hostname`. The repo/project name and
 common words (server, main, test, github.com, …) are excluded to cut noise.
 
+**Never-allowed terms**, from `~/.config/privacy-audit/terms` (one per line, `#` for
+comments). Any hit is a real leak, never benign. They match inside longer words, so a
+domain also catches its subdomains, and they are searched in files, history, commit and
+tag messages, and author identities. The file is private to the machine: never copy it,
+or a term from it, into a repo, a commit message or a PR. If the scan warns that the
+file is missing, say so in the report.
+
 **Fixed pattern library** (same for everyone):
 
 | Category | Examples |
@@ -58,6 +65,27 @@ common words (server, main, test, github.com, …) are excluded to cut noise.
 Each category is scanned in the **working tree** (tracked + untracked,
 ignoring `.gitignore`d files) and across **all history blobs**
 (`git rev-list --all`).
+
+## Text on GitHub
+
+The scan cannot see PR and issue text, which is as public as the code. For a repo on
+GitHub, download each of these with its own `gh` command:
+
+```bash
+gh api -X GET repos/OWNER/REPO/issues -f state=all -f per_page=100 --paginate --jq '.[].title, .[].body' > "$TMPDIR/text-1"
+gh api -X GET repos/OWNER/REPO/issues/comments -f per_page=100 --paginate --jq '.[].body' > "$TMPDIR/text-2"
+gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.[].body' > "$TMPDIR/text-3"
+```
+
+Then search them locally (never send a term to GitHub's search):
+
+```bash
+grep -inFf <(grep -vE '^[[:space:]]*(#|$)' ~/.config/privacy-audit/terms) "$TMPDIR"/text-*
+```
+
+Editing a PR keeps the old text in its edit history until it is deleted there. After a
+history rewrite, GitHub still serves the old commits through `refs/pull/*` until GitHub
+Support removes them.
 
 ## Interpreting results
 

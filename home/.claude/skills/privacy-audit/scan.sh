@@ -14,6 +14,9 @@
 #   - git config user.name tokens + user.email + email domain
 #   - $USER, basename of $HOME, $PWD path components
 #   - git remote hosts, `hostname`
+# Terms that must never appear in any repo come from a private file on this machine (one
+# per line, # for comments): $PRIVACY_TERMS_FILE, default ~/.config/privacy-audit/terms.
+# They match inside longer words too, and in commit and tag messages and identities.
 # Plus a fixed pattern library: home/abs paths, RFC1918 + link-local IPs,
 # secrets/keys/tokens, .env files, and email addresses.
 
@@ -82,6 +85,18 @@ done
 PERSONAL_RE=""
 [ -n "$PERSONAL_ALT" ] && PERSONAL_RE="\\b(${PERSONAL_ALT})\\b"
 
+# Never-allowed terms: no word bounds and no stop list, so a domain also matches its subdomains.
+TERMS_FILE="${PRIVACY_TERMS_FILE:-$HOME/.config/privacy-audit/terms}"
+NEVER_RE=""
+if [ -r "$TERMS_FILE" ]; then
+  while IFS= read -r t || [ -n "$t" ]; do
+    t="$(printf '%s' "$t" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    case "$t" in ''|'#'*) continue ;; esac
+    esc="$(printf '%s' "$t" | sed 's/[][\.*^$()+?{}|]/\\&/g')"
+    NEVER_RE="${NEVER_RE:+$NEVER_RE|}$esc"
+  done < "$TERMS_FILE"
+fi
+
 # ---------------------------------------------------------------------------
 # 2. Fixed pattern library (same for every user).
 # ---------------------------------------------------------------------------
@@ -99,7 +114,7 @@ scan_tree() {
   out="$(git grep -I -n -E -i --untracked -e "$re" -- . 2>/dev/null | grep -vF 'privacy-audit-report.md' | head -100)"
   if [ -n "$out" ]; then
     FOUND=1
-    printf '\n## %s — working tree\n%s\n' "$cat" "$out"
+    printf '\n## %s, working tree\n%s\n' "$cat" "$out"
     [ "$(printf '%s\n' "$out" | wc -l)" -ge 100 ] && printf '  ... (truncated at 100)\n'
   fi
 }
@@ -111,14 +126,34 @@ scan_history() {
   out="$(git grep -I -n -E -i -e "$re" $(git rev-list --all 2>/dev/null) 2>/dev/null | head -60)"
   if [ -n "$out" ]; then
     FOUND=1
-    printf '\n## %s — git HISTORY\n%s\n' "$cat" "$out"
+    printf '\n## %s, git HISTORY\n%s\n' "$cat" "$out"
     [ "$(printf '%s\n' "$out" | wc -l)" -ge 60 ] && printf '  ... (truncated at 60)\n'
+  fi
+}
+
+# scan_messages CATEGORY REGEX: commit messages and identities, and tag messages
+scan_messages() {
+  local cat="$1" re="$2" out
+  [ -n "$re" ] || return 0
+  out="$({
+    git log --all --format='%x01commit %h%n%an <%ae>%n%cn <%ce>%n%B'
+    git for-each-ref refs/tags --format='%01tag %(refname:short)%0a%(taggername) %(taggeremail)%0a%(contents)'
+  } 2>/dev/null | awk '/^\001/ {where = substr($0, 2); next} {print where ": " $0}' \
+    | grep -a -E -i -e "$re" | sort -u | head -60)"
+  if [ -n "$out" ]; then
+    FOUND=1
+    printf '\n## %s, commit and tag messages\n%s\n' "$cat" "$out"
   fi
 }
 
 echo "# privacy-audit report"
 echo
 echo "Derived personal/local terms searched: ${PERSONAL_ALT:-<none>}"
+if [ -n "$NEVER_RE" ]; then
+  echo "Never-allowed terms searched: $NEVER_RE"
+else
+  echo "WARNING: no never-allowed terms: $TERMS_FILE is missing or empty"
+fi
 
 # 3. Commit-identity check (history-only signal).
 ids="$(git log --all --format='%an <%ae>%n%cn <%ce>' 2>/dev/null | sort -u)"
@@ -127,6 +162,9 @@ echo "## Commit identities in history"
 printf '%s\n' "$ids"
 
 # 4. Run all scans (working tree + history).
+scan_tree "NEVER-ALLOWED terms" "$NEVER_RE"
+scan_history "NEVER-ALLOWED terms" "$NEVER_RE"
+scan_messages "NEVER-ALLOWED terms" "$NEVER_RE"
 for pair in "Personal/local terms|$PERSONAL_RE" \
             "Filesystem paths|$PATH_RE" \
             "Private IP addresses|$IP_RE" \
