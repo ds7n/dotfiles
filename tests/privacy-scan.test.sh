@@ -102,7 +102,23 @@ PRIVACY_TERMS_FILE="$TMP/label-terms" check_none "location labels are not matche
 
 new_repo refname
 git branch fix/secret-lab.example
-check "branch name" "$NAMES" "refs/heads/fix/secret-lab.example"
+check "branch name" "$NAMES" "fix/secret-lab.example"
+
+new_repo refprefix
+git update-ref refs/tags/v1 HEAD
+git update-ref refs/remotes/myremote/topic HEAD
+printf 'refs\nheads\ntags\nremotes\nmyremote\n' > "$TMP/prefix-terms"
+PRIVACY_TERMS_FILE="$TMP/prefix-terms" check_none "ref prefixes and remote names are not matched"
+
+new_repo quoting
+printf 'lab"a\\b\n' > "$TMP/quote-terms"
+: > 'x-lab"a\b'
+PRIVACY_TERMS_FILE="$TMP/quote-terms" check "file name with a quote and a backslash" "$NAMES" 'x-lab"a\b'
+git add .
+commit "add"
+git rm -q -- 'x-lab"a\\b'
+commit "remove"
+PRIVACY_TERMS_FILE="$TMP/quote-terms" check "deleted file name with a quote and a backslash" "$NAMES" 'x-lab"a\b'
 
 new_repo filename
 echo "harmless" > secret-lab.example.conf
@@ -134,20 +150,18 @@ skill="$(dirname "$SCAN")/SKILL.md"
 search="$(grep -F 'grep -inFf <(' "$skill" | sed "s#~/.config/privacy-audit/terms#$PRIVACY_TERMS_FILE#")"
 mkdir "$TMP/text"
 printf 'fine\nsee secret-lab.example\n' > "$TMP/text/text-1"
-if [ "$(TMPDIR="$TMP/text" bash -c "$search")" = "2:see secret-lab.example" ]; then
+if [ "$(bash -c "${search//DIR/$TMP/text}")" = "2:see secret-lab.example" ]; then
   echo "ok   documented GitHub text search finds a padded term"
 else
   echo "FAIL documented GitHub text search finds a padded term"; fails=$((fails + 1))
 fi
 
-# Each documented gh command runs in its own shell, where TMPDIR may be unset.
-paths="$(grep -oE '"[^" ]*TMPDIR[^ ]*' "$skill" | while read -r word; do
-  env -u TMPDIR bash -c "set -f; echo $word"
-done)"
-if [ "$paths" = $'/tmp/text-1\n/tmp/text-2\n/tmp/text-3\n/tmp/text-*' ]; then
-  echo "ok   documented commands work without TMPDIR"
+# The downloads can be private: every documented path must be in the private folder.
+if grep -q 'mktemp -d' "$skill" && ! grep -qE '/tmp|TMPDIR' <<<"$(grep -E '^(gh|grep) ' "$skill")" \
+  && [ "$(grep -cE '^(gh|grep) .*"DIR' "$skill")" = 4 ]; then
+  echo "ok   documented downloads go to a private folder"
 else
-  echo "FAIL documented commands work without TMPDIR: $paths"; fails=$((fails + 1))
+  echo "FAIL documented downloads go to a private folder"; fails=$((fails + 1))
 fi
 
 new_repo missing

@@ -183,14 +183,16 @@ scan_messages() {
   fi
 }
 
-# scan_names CATEGORY REGEX: branch, tag and file names, now and in history
+# scan_names CATEGORY REGEX: branch, tag and file names, now and in history.
+# -z: without it git escapes quotes and backslashes in names, which would hide a term.
 scan_names() {
   local cat="$1" re="$2" out
   [ -n "$re" ] || return 0
   out="$({
-    git for-each-ref --format='%(refname)'
-    git -c core.quotePath=false ls-files --cached --others --exclude-standard
-    git -c core.quotePath=false log --all -m --no-renames --name-only --format=
+    git for-each-ref --format='%(refname:lstrip=2)' refs/heads refs/tags
+    git for-each-ref --format='%(refname:lstrip=3)' refs/remotes
+    git ls-files -z --cached --others --exclude-standard | tr '\0' '\n'
+    git log --all -m --no-renames --name-only -z --format= | tr '\0' '\n'
   } 2>/dev/null | grep -a -E -i -e "$re" | sort -u | head -60)"
   if [ -n "$out" ]; then
     FOUND=1

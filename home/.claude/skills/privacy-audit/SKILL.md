@@ -69,19 +69,22 @@ ignoring `.gitignore`d files) and across **all history blobs**
 ## Text on GitHub
 
 The scan cannot see PR and issue text, which is as public as the code. For a repo on
-GitHub, download each of these with its own `gh` command:
+GitHub, make a folder only you can read with `mktemp -d` and put the path it prints in
+place of `DIR`. Then download each of these with its own `gh` command:
 
 ```bash
-gh api -X GET repos/OWNER/REPO/issues -f state=all -f per_page=100 --paginate --jq '.[].title, .[].body' > "${TMPDIR:-/tmp}/text-1"
-gh api -X GET repos/OWNER/REPO/issues/comments -f per_page=100 --paginate --jq '.[].body' > "${TMPDIR:-/tmp}/text-2"
-gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.[].body' > "${TMPDIR:-/tmp}/text-3"
+gh api -X GET repos/OWNER/REPO/issues -f state=all -f per_page=100 --paginate --jq '.[].title, .[].body' > "DIR/text-1"
+gh api -X GET repos/OWNER/REPO/issues/comments -f per_page=100 --paginate --jq '.[].body' > "DIR/text-2"
+gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.[].body' > "DIR/text-3"
 ```
 
 Then search them locally (never send a term to GitHub's search):
 
 ```bash
-grep -inFf <(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^(#|$)/d' ~/.config/privacy-audit/terms) "${TMPDIR:-/tmp}"/text-*
+grep -inFf <(sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; /^(#|$)/d' ~/.config/privacy-audit/terms) "DIR"/text-*
 ```
+
+Delete that folder afterwards.
 
 Editing a PR keeps the old text in its edit history until it is deleted there. After a
 history rewrite, GitHub still serves the old commits through `refs/pull/*` until GitHub
