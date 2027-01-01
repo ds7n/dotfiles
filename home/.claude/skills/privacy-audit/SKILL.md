@@ -50,7 +50,8 @@ common words (server, main, test, github.com, …) are excluded to cut noise.
 comments). Any hit is a real leak, never benign. They match in any case and inside longer
 words, so a domain also catches its subdomains. `find_terms.py` reads every object git can
 reach (file contents, link targets, file names, commits, tags), the working tree, and branch
-and tag names. It does not look inside archives or other encoded files. To see which commits
+and tag names. It does not look inside archives or other encoded files,
+ignored files, or repos inside this one. To see which commits
 hold a blob it lists: `git log --all --find-object=ID`; for a file name: `git log --all -- NAME`.
 
 The terms file is private to the machine: never copy it, or a term from it, into a repo, a

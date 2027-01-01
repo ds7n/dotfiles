@@ -168,8 +168,19 @@ def extra_header(repo: Repo) -> None:
     repo.git("branch", "odd", repo.altered("HEAD", "\n\n", f"\nnote one\n {TERM}\n\n"))
 
 
+def extra_header_name(repo: Repo) -> None:
+    repo.git("branch", "odd", repo.altered("HEAD", "\n\n", f"\n{TERM} one\n\n"))
+
+
 def tag_message(repo: Repo) -> None:
     repo.git("tag", "-a", "v1", "-m", f"built on {TERM}")
+
+
+def merged_tag(repo: Repo, text: str = TERM) -> None:
+    repo.git("tag", "-a", "merged", "-m", text)
+    value = repo.git("cat-file", "tag", "merged").replace("\n", "\n ")
+    repo.git("branch", "joined", repo.altered("HEAD", "\n\n", f"\nmergetag {value}\n\n"))
+    repo.git("tag", "-d", "merged")
 
 
 def tagger(repo: Repo) -> None:
@@ -221,6 +232,14 @@ def tag(repo: Repo) -> None:
     repo.git("tag", TERM)
 
 
+def alias_branch(repo: Repo) -> None:
+    repo.git("symbolic-ref", f"refs/heads/{TERM}", "refs/heads/main")
+
+
+def alias_tag(repo: Repo) -> None:
+    repo.git("symbolic-ref", f"refs/tags/{TERM}", "refs/heads/main")
+
+
 def remote_branch(repo: Repo) -> None:
     repo.git("remote", "add", "team/fork", ".")
     repo.git("update-ref", f"refs/remotes/team/fork/fix/{TERM}", "HEAD")
@@ -245,7 +264,9 @@ PLACES: list[tuple[Callable[[Repo], None], str, str]] = [
     (author, STORED, f"<me@{TERM}>"),
     (committer, STORED, f": {TERM} <"),
     (extra_header, STORED, f": {TERM}"),
+    (extra_header_name, STORED, f": {TERM} one"),
     (tag_message, STORED, f": built on {TERM}"),
+    (merged_tag, STORED, f": {TERM}"),
     (tagger, STORED, f"tester <me@{TERM}>"),
     (tag_of_tag, STORED, f": built on {TERM}"),
     (tagged_blob, STORED, f": {TERM}"),
@@ -256,6 +277,8 @@ PLACES: list[tuple[Callable[[Repo], None], str, str]] = [
     (replaced_commit, STORED, f": {TERM}"),
     (branch, REFS, f"refs/heads/fix/{TERM}: fix/{TERM}"),
     (tag, REFS, f"refs/tags/{TERM}: {TERM}"),
+    (alias_branch, REFS, f"refs/heads/{TERM}: {TERM}"),
+    (alias_tag, REFS, f"refs/tags/{TERM}: {TERM}"),
     (remote_branch, REFS, f": fix/{TERM}"),
 ]
 
@@ -329,10 +352,12 @@ class PrivacyScan(unittest.TestCase):
         repo.git("update-ref", "refs/remotes/team/fork/topic", "HEAD")
         repo.git("symbolic-ref", "refs/remotes/team/fork/HEAD", "refs/remotes/team/fork/topic")
         repo.git("tag", "-a", "v1", "-m", "harmless")
+        repo.git("notes", "add", "-m", "harmless")
+        merged_tag(repo, "harmless")
         repo.write("f")
         repo.commit("second")
         ids = [repo.git("rev-parse", name) for name in ("HEAD", "HEAD~1", "HEAD^{tree}", "HEAD:f")]
-        words = ["commit", "tag", "tree", "parent", "blob", "object", "type", "refs", "heads", "remotes", "fork", "HEAD", "100644"]
+        words = ["commit", "commits", "mergetag", "tagger", "author", "committer", "tag", "tree", "parent", "blob", "object", "type", "refs", "heads", "remotes", "fork", "HEAD", "100644"]
         repo.terms("\n".join([*words, *ids]))
         self.assertEqual(repo.run(), (0, f"Never-allowed terms searched: {len(words) + len(ids)}\n"))
 
@@ -363,7 +388,32 @@ class PrivacyScan(unittest.TestCase):
         for text in (None, "# only a comment\n"):
             path = Path(repo.env["PRIVACY_TERMS_FILE"])
             path.unlink() if text is None else path.write_text(text)
-            self.assertEqual(repo.run(), (0, f"WARNING: no never-allowed terms: {path} is missing or empty\n"))
+            self.assertEqual(repo.run(), (2, f"WARNING: no never-allowed terms: {path} is missing or empty\n"))
+        del repo.env["PRIVACY_TERMS_FILE"]  # Without one of your own, the other searches still count.
+        path = self.dir / ".config/privacy-audit/terms"
+        self.assertEqual(repo.run(), (0, f"WARNING: no never-allowed terms: {path} is missing or empty\n"))
+        path.parent.mkdir(parents=True)
+        path.write_text(TERM)
+        self.assertEqual(repo.run()[0], 1)
+
+    def test_relative_terms_path(self) -> None:
+        repo = self.repo()
+        repo.write("sub/f", TERM)
+        repo.env["PRIVACY_TERMS_FILE"] = "../../terms"
+        for program in ("find_terms.py", "scan.sh"):
+            code, output = repo.run(program, cwd="sub")
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"sub/f: {TERM}", self.section(output, TREE))
+
+    def test_same_letters_written_differently(self) -> None:
+        for term, text in (("ΟΣ", "ΟΣΑ"), ("Straße", "STRASSE"), ("Jos\u00e9", "JOSE\u0301"), ("Jose\u0301", "jos\u00e9")):
+            with self.subTest(term):
+                repo = self.repo(f"r{len(list(self.dir.iterdir()))}")
+                repo.terms(term)
+                repo.write("f", text)
+                self.assertEqual(repo.run()[0], 1)
+        repo.terms("Jose")  # Another letter, not another way to write it.
+        self.assertEqual(repo.run()[0], 0)
 
     def test_report_file(self) -> None:
         repo = self.repo()
@@ -387,6 +437,12 @@ class PrivacyScan(unittest.TestCase):
         self.assertIn("RESULT: incomplete", output)
         self.assertNotIn("RESULT: clean", output)
 
+        repo = self.repo("broken-ref")
+        (repo.path / ".git/refs/heads/odd").write_text("not an id\n")
+        code, output = repo.run()
+        self.assertEqual(code, 2)
+        self.assertIn("WARNING: ", output)
+
         repo = self.repo("shallow-source")
         repo.commit("second")
         repo.git("clone", "-q", "--depth=1", f"file://{repo.path}", str(self.dir / "shallow"))
@@ -401,6 +457,24 @@ class PrivacyScan(unittest.TestCase):
         (repo.path / "f").chmod(0)
         code, output = repo.run()
         self.assertEqual((code, output), (2, "Never-allowed terms searched: 1\nWARNING: could not read f\n"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_unreadable_folder(self) -> None:
+        for track in (False, True):
+            with self.subTest(tracked=track):
+                repo = self.repo(f"tracked-{track}")
+                repo.write("locked/f")
+                if track:
+                    repo.commit("add")
+                repo.write("locked/f", TERM)
+                (repo.path / "locked").chmod(0)
+                try:
+                    code, output = repo.run()
+                    self.assertEqual(code, 2)
+                    self.assertIn("locked", output)
+                    self.assertIn("RESULT: incomplete", repo.run("scan.sh")[1])
+                finally:
+                    (repo.path / "locked").chmod(0o700)
 
     def test_given_files(self) -> None:
         repo = self.repo()

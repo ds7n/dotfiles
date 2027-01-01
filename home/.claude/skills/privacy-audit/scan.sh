@@ -23,6 +23,7 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+START="$PWD"
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
   echo "privacy-audit: not inside a git repository" >&2
@@ -143,7 +144,8 @@ printf '%s\n' "$ids"
 # 4. Run all scans (working tree + history).
 INCOMPLETE=0
 echo
-python3 -I -B "$HERE/find_terms.py"
+# From where the user started, because $PRIVACY_TERMS_FILE can be a relative path.
+(cd "$START" && python3 -I -B "$HERE/find_terms.py")
 case $? in
   0) ;;
   1) FOUND=1 ;;

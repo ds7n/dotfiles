@@ -11,17 +11,19 @@ comments. They match in any case and inside longer words.
 In a repo there is one rule instead of one search per kind of data: read every object git can
 reach (file contents and link targets, file names, commits, tags), then the working tree, then
 the names of branches and tags. Nothing is decompressed or decoded, so a term inside an archive,
-or in UTF-16 text, is not found.
+or in UTF-16 text, is not found. Ignored files, and repos inside this one, are not searched.
 
 Exit status: 0 nothing found, 1 found, 2 the search is incomplete. Never modifies anything.
 """
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +32,8 @@ REPORT = "privacy-audit-report.md"  # An untracked report quotes what it found.
 MAX_SHOWN = 100  # Hits printed per section.
 MAX_LINE = 200  # Characters printed around a hit.
 ID_HEADERS = {b"tree", b"parent", b"object", b"type"}  # Written by git, not by a person.
+GIT_HEADERS = {b"author", b"committer", b"encoding", b"gpgsig", b"gpgsig-sha256", b"mergetag", b"tag", b"tagger"}
+STORED_ONLY = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
 
 
 class IncompleteError(Exception):
@@ -57,6 +61,16 @@ class Search:
                 shown = _printable(raw.decode("utf-8", "surrogateescape")[start:start + MAX_LINE])
                 self.hits.setdefault(section, []).append(f"{_printable(where)}: {shown}")
 
+    def git(self, *args: str) -> bytes:
+        """Run git and return its output. A warning means that git skipped something."""
+        # Show what is stored: no replaced commits, and no downloads of missing objects.
+        done = subprocess.run(["git", *args], capture_output=True, env=os.environ | STORED_ONLY, check=False)
+        said = done.stderr.decode("utf-8", "replace").strip()
+        if done.returncode:
+            raise IncompleteError(f"git {args[0]} failed: {said}")
+        self.unread += [f"everything; git said: {line}" for line in said.splitlines()]
+        return done.stdout
+
     def report(self) -> int:
         """Print the findings and return the exit status."""
         for section, hits in self.hits.items():
@@ -73,7 +87,14 @@ class Search:
 
 
 def _fold(data: bytes) -> str:
-    return data.decode("utf-8", "surrogateescape").lower()
+    return _caseless(data.decode("utf-8", "surrogateescape"))
+
+
+def _caseless(text: str) -> str:
+    """Make texts that differ only in case, or in how accents are stored, the same."""
+    if text.isascii():
+        return text.lower()
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
 
 
 def _printable(text: str) -> str:
@@ -89,22 +110,12 @@ def read_terms(path: Path) -> list[str]:
     except OSError as error:
         raise IncompleteError(f"cannot read {path}: {error.strerror}") from error
     lines = (line.strip() for line in text.splitlines())
-    return sorted({line.lower() for line in lines if line and not line.startswith("#")})
+    return sorted({_caseless(line) for line in lines if line and not line.startswith("#")})
 
 
-def git(*args: str) -> bytes:
-    """Run git and return its output."""
-    # Show what is stored: no replaced commits, and no downloads of missing objects.
-    env = os.environ | {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
-    done = subprocess.run(["git", *args], capture_output=True, env=env, check=False)
-    if done.returncode:
-        raise IncompleteError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()}")
-    return done.stdout
-
-
-def objects() -> Iterator[tuple[str, str, str, bytes]]:
+def objects(search: Search) -> Iterator[tuple[str, str, str, bytes]]:
     """Yield the id, kind, path and contents of every object reachable from a ref or the index."""
-    listed = git("rev-list", "--objects", "--all", "--indexed-objects")
+    listed = search.git("rev-list", "--objects", "--all", "--indexed-objects")
     paths: dict[bytes, str] = {}
     for line in listed.split(b"\n")[:-1]:
         sha, _, found_at = line.partition(b" ")
@@ -112,7 +123,7 @@ def objects() -> Iterator[tuple[str, str, str, bytes]]:
     with tempfile.TemporaryFile() as wanted:
         wanted.write(b"".join(sha + b"\n" for sha in paths))
         wanted.seek(0)
-        env = os.environ | {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1"}
+        env = os.environ | STORED_ONLY
         with subprocess.Popen(["git", "cat-file", "--batch"], stdin=wanted, stdout=subprocess.PIPE, env=env) as reader:
             assert reader.stdout is not None
             for sha, path in paths.items():
@@ -152,15 +163,17 @@ def stored_paths(trees: dict[str, list[tuple[bytes, str]]]) -> Iterator[tuple[by
 
 
 def written_text(data: bytes) -> bytes:
-    """Return what people wrote in a commit or tag: all but the ids git put there."""
+    """Return what people wrote in a commit or tag: not the header names and ids of git."""
     head, _, message = data.partition(b"\n\n")
     kept, encoding = [], ""
-    for line in head.split(b"\n"):
-        key, _, value = line.partition(b" ")
+    for header in head.replace(b"\n ", b"\0").split(b"\n"):  # A longer value goes on after "newline space".
+        key, _, value = header.replace(b"\0", b"\n").partition(b" ")
         if key == b"encoding":
             encoding = value.decode("ascii", "replace")
+        if key == b"mergetag":  # A copy of the tag that was merged.
+            value = written_text(value)
         if key not in ID_HEADERS:
-            kept.append(value)
+            kept.append(value if key in GIT_HEADERS else key + b" " + value)
     text = b"\n".join([*kept, message])
     try:
         return text.decode(encoding).encode() if encoding else text
@@ -171,9 +184,9 @@ def written_text(data: bytes) -> bytes:
 def search_objects(search: Search) -> None:
     """Search everything git has stored."""
     section = "stored in git"
-    id_size = 32 if git("rev-parse", "--show-object-format").strip() == b"sha256" else 20
+    id_size = 32 if search.git("rev-parse", "--show-object-format").strip() == b"sha256" else 20
     trees: dict[str, list[tuple[bytes, str]]] = {}
-    for sha, kind, path, data in objects():
+    for sha, kind, path, data in objects(search):
         if kind == "blob":
             search.look(section, f"blob {sha[:10]} {path}", data)
         elif kind == "tree":
@@ -181,6 +194,9 @@ def search_objects(search: Search) -> None:
         else:
             search.look(section, f"{kind} {sha[:10]}", written_text(data))
     for folder, path_name in stored_paths(trees):
+        # Git names the file of a note after the commit it is for, split over folders.
+        if len(path_name.replace(b"/", b"")) == 2 * id_size and re.fullmatch(rb"[0-9a-f/]+", path_name):
+            continue
         if not any(term in _fold(folder) for term in search.terms):  # Else the folder was listed.
             search.look(section, "file name", path_name)
 
@@ -188,8 +204,8 @@ def search_objects(search: Search) -> None:
 def search_working_tree(search: Search) -> None:
     """Search tracked and untracked files that are not ignored, without following links."""
     section = "working tree"
-    tracked = set(git("ls-files", "-z", "--cached").split(b"\0"))
-    others = set(git("ls-files", "-z", "--others", "--exclude-standard").split(b"\0"))
+    tracked = set(search.git("ls-files", "-z", "--cached").split(b"\0"))
+    others = set(search.git("ls-files", "-z", "--others", "--exclude-standard").split(b"\0"))
     for raw in sorted((tracked | others) - {b""}):
         name = os.fsdecode(raw)
         search.look(section, "file name", raw)
@@ -209,15 +225,17 @@ def search_working_tree(search: Search) -> None:
 
 def search_ref_names(search: Search) -> None:
     """Search branch and tag names, without the parts git or the name of a remote adds."""
-    remotes = sorted(git("remote").decode("utf-8", "surrogateescape").splitlines(), key=len, reverse=True)
-    for line in git("for-each-ref", "--format=%(refname) %(symref)").splitlines():
+    remotes = sorted(search.git("remote").decode("utf-8", "surrogateescape").splitlines(), key=len, reverse=True)
+    for line in search.git("for-each-ref", "--format=%(refname) %(symref)").splitlines():
         ref, _, symref = os.fsdecode(line).partition(" ")
         _, space, name = [*ref.split("/", 2), "", ""][:3]
-        if symref or space == "replace":  # origin/HEAD is no branch; a replace ref is named by an id.
+        if space == "replace" or ref == "refs/notes/commits":  # Named by git.
             continue
         if space == "remotes":
             remote = next((r for r in remotes if name.startswith(f"{r}/")), name.partition("/")[0])
             name = name[len(remote) + 1:]
+            if symref and name == "HEAD":  # Made by git: it points at the default branch.
+                continue
         search.look("branch and tag names", ref, os.fsencode(name))
 
 
@@ -228,7 +246,7 @@ def main() -> int:
         search = Search(read_terms(path))
         if not search.terms:
             print(f"WARNING: no never-allowed terms: {path} is missing or empty")
-            return 0
+            return 2 if os.environ.get("PRIVACY_TERMS_FILE") else 0  # Asked for, so it should be there.
         # Only the number: a report may end up in a file that others can read.
         print(f"Never-allowed terms searched: {len(search.terms)}")
         if sys.argv[1:]:
@@ -238,12 +256,12 @@ def main() -> int:
                 except OSError:
                     search.unread.append(name)
             return search.report()
-        if git("rev-parse", "--is-bare-repository").strip() == b"false":
-            os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
+        if search.git("rev-parse", "--is-bare-repository").strip() == b"false":
+            os.chdir(os.fsdecode(search.git("rev-parse", "--show-toplevel").rstrip(b"\n")))
             search_working_tree(search)
         search_objects(search)
         search_ref_names(search)
-        if git("rev-parse", "--is-shallow-repository").strip() == b"true":
+        if search.git("rev-parse", "--is-shallow-repository").strip() == b"true":
             search.unread.append("the older history: this is a shallow clone")
         return search.report()
     except IncompleteError as error:
