@@ -35,7 +35,8 @@ Run the read-only detector from inside the target repo:
 
 It modifies nothing. Exit code 1 = findings, 0 = clean. Extra args add
 case-insensitive personal terms (e.g. a prior employer, a real name not in
-git config). Pipe to a file to triage: `scan.sh > /tmp/privacy.txt`.
+git config). The report quotes what it finds, so to triage it from a file, save it in a
+folder only you can read: `mktemp -d` prints one, then `scan.sh > DIR/privacy.txt`.
 
 ## What it checks
 

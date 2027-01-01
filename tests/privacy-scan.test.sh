@@ -110,6 +110,25 @@ git update-ref refs/remotes/myremote/topic HEAD
 printf 'refs\nheads\ntags\nremotes\nmyremote\n' > "$TMP/prefix-terms"
 PRIVACY_TERMS_FILE="$TMP/prefix-terms" check_none "ref prefixes and remote names are not matched"
 
+new_repo remotenames
+git remote add team/myprivate .
+git update-ref refs/remotes/team/myprivate/topic HEAD
+git remote add origin .
+git update-ref refs/remotes/origin/trunk HEAD
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+printf 'myprivate\nHEAD\n' > "$TMP/remote-terms"
+PRIVACY_TERMS_FILE="$TMP/remote-terms" check_none "remote names with a slash and a remote's HEAD are not matched"
+git update-ref refs/remotes/team/myprivate/fix/secret-lab.example HEAD
+check "remote branch name" "$NAMES" "fix/secret-lab.example"
+
+new_repo header
+report="$(bash "$SCAN" || true)"
+if grep -qx 'Never-allowed terms searched: 2' <<<"$report" && ! grep -qiE 'secret-lab|odd' <<<"$report"; then
+  echo "ok   a clean report gives the number of terms, not the terms"
+else
+  echo "FAIL a clean report gives the number of terms, not the terms"; fails=$((fails + 1))
+fi
+
 new_repo quoting
 printf 'lab"a\\b\n' > "$TMP/quote-terms"
 : > 'x-lab"a\b'

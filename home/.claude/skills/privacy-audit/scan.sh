@@ -183,6 +183,21 @@ scan_messages() {
   fi
 }
 
+# remote_branches: names of remote branches, without the remote's own name, which may have slashes.
+# Skips symbolic refs such as origin/HEAD: they are not branches.
+remote_branches() {
+  local ref symref remote best
+  while IFS=' ' read -r ref symref; do
+    [ -z "$symref" ] || continue
+    ref="${ref#refs/remotes/}"
+    best="${ref%%/*}"                     # refs left by a remote that is gone
+    while IFS= read -r remote; do
+      case "$ref" in "$remote"/*) [ "${#remote}" -le "${#best}" ] || best="$remote" ;; esac
+    done < <(git remote)
+    printf '%s\n' "${ref#"$best"/}"
+  done < <(git for-each-ref --format='%(refname) %(symref)' refs/remotes)
+}
+
 # scan_names CATEGORY REGEX: branch, tag and file names, now and in history.
 # -z: without it git escapes quotes and backslashes in names, which would hide a term.
 scan_names() {
@@ -190,7 +205,7 @@ scan_names() {
   [ -n "$re" ] || return 0
   out="$({
     git for-each-ref --format='%(refname:lstrip=2)' refs/heads refs/tags
-    git for-each-ref --format='%(refname:lstrip=3)' refs/remotes
+    remote_branches
     git ls-files -z --cached --others --exclude-standard | tr '\0' '\n'
     git log --all -m --no-renames --name-only -z --format= | tr '\0' '\n'
   } 2>/dev/null | grep -a -E -i -e "$re" | sort -u | head -60)"
@@ -204,7 +219,8 @@ echo "# privacy-audit report"
 echo
 echo "Derived personal/local terms searched: ${PERSONAL_ALT:-<none>}"
 if [ -n "$NEVER_RE" ]; then
-  echo "Never-allowed terms searched: $NEVER_RE"
+  # Only the number: a report may end up in a file that others can read.
+  echo "Never-allowed terms searched: $(grep -c . <<<"$NEVER_TERMS")"
 else
   echo "WARNING: no never-allowed terms: $TERMS_FILE is missing or empty"
 fi
