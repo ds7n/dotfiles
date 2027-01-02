@@ -5,18 +5,19 @@ A systemd user timer runs this outside every agent sandbox. It keeps its own cod
 and git data in ~/.ssh/apply-merged, which agents can neither read nor write, and never
 runs git inside a checkout an agent can write (its .git/config could run code).
 
-~ links to files under dotfiles-live/home, which is itself a link to one complete version in
-dotfiles-live/versions. One pass:
+~ links to files under dotfiles-live/home, a folder with one complete version. The versions it
+replaced are in dotfiles-live/versions. One pass:
   1. Fetch the default branch.
   2. Walk the new commits in order. A commit that touches a guarded file counts only if
      GitHub says the owner merged its pull request, or approved the exact commit that
      was merged. Stop at the first that does not.
   3. Build a new version: the last approved commit combined with the local edits. On a
      conflict the merged version wins and the edit is saved in ~/.ssh/apply-merged/backup.
-  4. Switch: repoint dotfiles-live/home in one step. Before it the old version is live, after
-     it the new one, so a pass that was killed has nothing to undo. It is done between two
-     sandboxed commands if possible: Claude Code renames links to its settings in ~ when
-     they lead somewhere else after a command than before it.
+  4. Switch: swap dotfiles-live/home and the new version in one step. Before it the old version
+     is live, after it the new one, so a pass that was killed has nothing to undo. No link may
+     change or lead somewhere else: an open Claude Code session remembers where the links to
+     its settings led, and renames them after its next command if that is not so any more,
+     however long ago it changed. That is why dotfiles-live/home is not a link itself.
   5. Work out from the live version what else must be true (links in ~, this script's own
      copy, systemd) and make it so. Repeating this is always safe.
 
@@ -62,7 +63,8 @@ UNGUARDED = (
 RESERVED = (".ssh/apply-merged", ".local/share/dotfiles-live", ".local/state/apply-merged")
 KEEP_VERSIONS = 20
 KEEP_NOTES = 20
-BEFORE = "before-switch"  # The plain folder that was live before there were versions.
+BEFORE = "before-switch"  # A live folder this job did not build.
+MARK = ".dotfiles-version"  # The file with its own name in every version. Nothing else may have this name.
 ASIDE = ".before-dotfiles"
 GAP_WAIT = 60  # Seconds one pass waits for a moment without a sandboxed command.
 MAX_POSTPONED = 30 * 60  # Seconds after which the next pass puts an update live without such a moment.
@@ -115,12 +117,12 @@ class Config:
 
     @property
     def root(self) -> Path:
-        """The live version: a link to one folder in ``versions``."""
+        """The live version. A real folder, so that no link ever leads somewhere else."""
         return self.live / PACKAGE
 
     @property
     def versions(self) -> Path:
-        """Every version kept, one folder each."""
+        """Every version that was replaced, one folder each."""
         return self.live / "versions"
 
     @property
@@ -200,7 +202,7 @@ def tree(cfg: Config, sha: str) -> dict[str, Entry]:
         if kind != "blob":
             raise ApplyError(f"{os.fsdecode(path)} is a {kind}, not a file")
         files[os.fsdecode(path).removeprefix(f"{PACKAGE}/")] = Entry(mode, _git(cfg, "cat-file", "blob", blob))
-    return files
+    return {rel: entry for rel, entry in files.items() if not _is_mark(rel)}
 
 
 # --- approval ---
@@ -316,8 +318,12 @@ def _read(name: Path | str, folder: int | None = None) -> Entry | None:
         return Entry("100755" if perm & 0o100 else "100644", handle.read(), perm)
 
 
+def _is_mark(rel: str) -> bool:
+    return PurePosixPath(rel).parts[0] == MARK
+
+
 def _files(root: Path) -> Files:
-    """Read a whole version. A link to a folder counts as one entry."""
+    """Read a whole version, without its marker. A link to a folder counts as one entry."""
 
     def stop(error: OSError) -> None:
         raise error  # A folder that cannot be read must not count as deleted.
@@ -329,7 +335,7 @@ def _files(root: Path) -> Files:
             entry = _read(path)
             if entry is not None:
                 found[str(path.relative_to(root))] = entry
-    return dict(sorted(found.items()))
+    return {rel: entry for rel, entry in sorted(found.items()) if not _is_mark(rel)}
 
 
 def _create(path: Path, entry: Entry) -> None:
@@ -595,6 +601,7 @@ class _Pass:
         self.expected: dict[str, str] | None = None  # The marks of the only edits to take out of ~, if not all.
         self.is_surprised = False  # Whether another edit was there, and left there.
         self.notes: list[str] = []
+        self.is_recorded = False  # Whether the live version is a real folder that this job put there.
         self.version = self._current()
         known = self.state.setdefault("versions", {}).get(self.version, {})
         self.applied: str = known.get("sha", state["applied"])
@@ -623,17 +630,45 @@ class _Pass:
     def _current(self) -> str | None:
         """Name the live version, finishing a switch that was killed half way."""
         root, spare = self.cfg.root, self.cfg.live / ".next"
-        if spare.is_symlink():
+        if spare.is_symlink():  # Both left by the job from when the live version was a link.
             spare.unlink()
         elif spare.is_dir():
             spare.rename(self.cfg.versions / BEFORE)
-        if not root.is_symlink():
-            return BEFORE if root.is_dir() else None
-        name = PurePosixPath(os.readlink(root)).name
-        folder = self.cfg.versions / name
-        if os.readlink(root) != f"versions/{name}" or folder.is_symlink() or not folder.is_dir():
-            raise ApplyError(f"{root} does not lead to a version")
+        if root.is_symlink():
+            name = PurePosixPath(os.readlink(root)).name
+            folder = self.cfg.versions / name
+            if os.readlink(root) != f"versions/{name}" or folder.is_symlink() or not folder.is_dir():
+                raise ApplyError(f"{root} does not lead to a version")
+            return name
+        if not root.is_dir():
+            return None
+        mark = _read(root / MARK)
+        name = os.fsdecode(mark.data) if mark and mark.mode != "120000" else ""
+        self._end_swap(name)
+        versions = self.state.setdefault("versions", {})
+        info = versions.get(name, {})
+        is_built = "replaces" in info  # Not so for a folder that was only found or moved out of ~.
+        if is_built and not os.path.lexists(self.cfg.versions / name):
+            self.is_recorded = True
+            return name
+        # Not put there by this job. What is in it counts as edits, of the version it is a copy of if that is known.
+        name, number = BEFORE, 1
+        while os.path.lexists(self.cfg.versions / name):
+            number += 1
+            name = f"{BEFORE}-{number}"
+        versions[name] = {"sha": info["sha"]} if is_built else {}
         return name
+
+    def _end_swap(self, live: str) -> None:
+        """Give the version that the live one was swapped with its own name again, if that is still to do."""
+        swap = self.state.pop("swap", None)
+        if not swap or swap["new"] != live:  # Killed before the swap: then nothing has moved.
+            return
+        out = self.cfg.versions / live
+        if out.is_symlink():  # The link from before the live version was a folder. What it led to is in its place.
+            out.unlink()
+        elif out.is_dir():
+            out.rename(self.cfg.versions / swap["old"])
 
     def _take_out(self, left: dict[str, str | None], *, swap: bool) -> None:
         """Move names out of ~ into a folder that is kept like an old version.
@@ -792,26 +827,25 @@ class _Pass:
         for rel, entry in files.items():
             (build / rel).parent.mkdir(parents=True, exist_ok=True)
             _create(build / rel, entry)
+        _create(build / MARK, Entry("100644", os.fsencode(name)))
         versions = self.state["versions"]
         now = {rel: entry.mark for rel, entry in self.local.items()}
         versions[name] = {"sha": sha, "replaces": self.version, "merged": merged, "took": took}
         if self.version:
             # What it replaced stays on record: if this switch is never reached, it is looked at again.
             versions[self.version] = {**versions.get(self.version, {}), "sha": self.applied, "left": now}
+            self.state["swap"] = {"new": name, "old": self.version}
         self.save()
         build.rename(cfg.versions / name)
         _flush(cfg.live, cfg.base)  # After a power cut the switch must not be there without the files.
-        spare = cfg.live / ".next"
-        spare.symlink_to(f"versions/{name}")
-        if self.version == BEFORE:
-            folder = os.open(cfg.live, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                _rename(folder, spare.name, folder, cfg.root.name, swap=True)
-            finally:
-                os.close(folder)
-            spare.rename(cfg.versions / BEFORE)
-        else:
-            spare.replace(cfg.root)
+        live, kept = (os.open(folder, os.O_RDONLY | os.O_DIRECTORY) for folder in (cfg.live, cfg.versions))
+        try:
+            _rename(kept, name, live, cfg.root.name, swap=self.version is not None)
+        finally:
+            os.close(live)
+            os.close(kept)
+        self._end_swap(name)
+        self.is_recorded = True
         versions[name]["early"] = [rel for rel in self.state["links"] if self._is_saved_over(rel)]
         self.version, self.applied, self.local = name, sha, files
 
@@ -855,9 +889,9 @@ class _Pass:
         return combine(self.cfg, old, new, mine), took
 
     def needs_switch(self, files: Files) -> bool:
-        """Whether the live version is not exactly these files."""
+        """Whether the live version is not exactly these files, in a folder this job put there."""
         live = {rel: entry.mark for rel, entry in self.local.items()}
-        return self.version in (None, BEFORE) or {rel: entry.mark for rel, entry in files.items()} != live
+        return not self.is_recorded or {rel: entry.mark for rel, entry in files.items()} != live
 
     def is_time(self) -> bool:
         """Wait for a gap between sandboxed commands. Returns whether an update may go live now.
@@ -945,8 +979,8 @@ class _Pass:
     def prune(self) -> None:
         """Delete the oldest versions, and the oldest folders with what was moved out of ~."""
         # A stopped pass can leave a record without a folder.
-        there = [name for name in self.state["versions"] if (self.cfg.versions / name).is_dir()]
-        names = sorted(name for name in there if name not in (self.version, BEFORE))
+        there = [name for name in self.state["versions"] if name == self.version or (self.cfg.versions / name).is_dir()]
+        names = sorted(name for name in there if name != self.version and not name.startswith(BEFORE))
         taken = [name for name in names if self.state["versions"][name].get("taken")]
         whole = [name for name in names if name not in taken]
         gone = [*whole[: -(KEEP_VERSIONS - 1)], *taken[:-KEEP_VERSIONS]]

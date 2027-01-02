@@ -30,12 +30,16 @@ request **you** merged, or whose last commit you approved on GitHub before an ag
 (theme and display data need no approval). It stops at the first commit without either, and
 asks GitHub about it again every ten minutes.
 
-Each update is built as a complete folder in `dotfiles-live/versions`; then `home` is pointed
-at it in one step, so an update is live as a whole or not at all. The last 20 are kept.
+Each update is built as a complete folder in `dotfiles-live/versions`, then swapped with
+`home` in one step, so an update is live as a whole or not at all. The last 20 are kept.
 
-An update waits for a moment when no agent is running a sandboxed command, for about 30
-minutes at most. Otherwise Claude Code can rename `~/.claude/settings.json`, `~/.claude/CLAUDE.md` and
-`~/.gitconfig` when that command ends. The next pass makes such missing links again.
+`home` is a real folder, not a link to a version. An open Claude Code session remembers where
+the links to its settings led. If one leads somewhere else later, it renames
+`~/.claude/settings.json`, `~/.claude/CLAUDE.md` or the link to the version after its next
+command. With the swap no link ever changes. The next pass makes missing links again.
+
+An update also waits for a moment when no agent is running a sandboxed command, for about 30
+minutes at most.
 
 | To... | Do |
 |---|---|
@@ -47,6 +51,9 @@ minutes at most. Otherwise Claude Code can rename `~/.claude/settings.json`, `~/
 - **Local edits:** editing `~/.tmux.conf` and friends still works at once. The edits are carried
   along and combined with later changes. If they conflict, the merged version wins and yours is
   saved in `~/.ssh/apply-merged/backup/`; the status lists it under `recent`.
+- **Going back by hand:** move `home` into `versions/` and one of the versions there to `home`.
+  Its content is live at once, without local edits that are only in newer versions; those stay in
+  `versions/`. Merged changes are applied to it again by the next pass, so revert one on GitHub first.
 - **Your own file where a new link goes:** renamed to `<name>.before-dotfiles`.
 - **Don't run `install.sh`** on such a machine: it links `~` back to the checkout.
 
