@@ -64,7 +64,7 @@ RESERVED = (".ssh/apply-merged", ".local/share/dotfiles-live", ".local/state/app
 KEEP_VERSIONS = 20
 KEEP_NOTES = 20
 BEFORE = "before-switch"  # A live folder this job did not build.
-MARK = ".dotfiles-version"  # The file with its own name in every version. It is no dotfile.
+MARK = ".dotfiles-version"  # The file with its own name in every version. Nothing else may have this name.
 ASIDE = ".before-dotfiles"
 GAP_WAIT = 60  # Seconds one pass waits for a moment without a sandboxed command.
 MAX_POSTPONED = 30 * 60  # Seconds after which the next pass puts an update live without such a moment.
@@ -202,8 +202,7 @@ def tree(cfg: Config, sha: str) -> dict[str, Entry]:
         if kind != "blob":
             raise ApplyError(f"{os.fsdecode(path)} is a {kind}, not a file")
         files[os.fsdecode(path).removeprefix(f"{PACKAGE}/")] = Entry(mode, _git(cfg, "cat-file", "blob", blob))
-    files.pop(MARK, None)
-    return files
+    return {rel: entry for rel, entry in files.items() if not _is_mark(rel)}
 
 
 # --- approval ---
@@ -319,8 +318,12 @@ def _read(name: Path | str, folder: int | None = None) -> Entry | None:
         return Entry("100755" if perm & 0o100 else "100644", handle.read(), perm)
 
 
+def _is_mark(rel: str) -> bool:
+    return PurePosixPath(rel).parts[0] == MARK
+
+
 def _files(root: Path) -> Files:
-    """Read a whole version. A link to a folder counts as one entry."""
+    """Read a whole version, without its marker. A link to a folder counts as one entry."""
 
     def stop(error: OSError) -> None:
         raise error  # A folder that cannot be read must not count as deleted.
@@ -332,8 +335,7 @@ def _files(root: Path) -> Files:
             entry = _read(path)
             if entry is not None:
                 found[str(path.relative_to(root))] = entry
-    found.pop(MARK, None)
-    return dict(sorted(found.items()))
+    return {rel: entry for rel, entry in sorted(found.items()) if not _is_mark(rel)}
 
 
 def _create(path: Path, entry: Entry) -> None:
@@ -601,9 +603,6 @@ class _Pass:
         self.notes: list[str] = []
         self.is_recorded = False  # Whether the live version is a real folder that this job put there.
         self.version = self._current()
-        newest = state.get("live")
-        # The names start with the time. A newer one than recorded is from a pass that was killed.
-        self.is_put_back = bool(self.version and newest and self.version < newest)
         known = self.state.setdefault("versions", {}).get(self.version, {})
         self.applied: str = known.get("sha", state["applied"])
         self.local = _files(cfg.root) if self.version else {}
@@ -645,24 +644,30 @@ class _Pass:
             return None
         mark = _read(root / MARK)
         name = os.fsdecode(mark.data) if mark else ""
-        if name in self.state.get("versions", {}):
+        self._end_swap(name)
+        versions = self.state.setdefault("versions", {})
+        info = versions.get(name, {})
+        if "replaces" in info and not os.path.lexists(self.cfg.versions / name):
             self.is_recorded = True
-            self._file_replaced(name)
             return name
-        # Not built by this job: what is in it counts as edits.
+        # Not put there by this job. What is in it counts as edits, of the version it is a copy of if that is known.
         name, number = BEFORE, 1
         while os.path.lexists(self.cfg.versions / name):
             number += 1
             name = f"{BEFORE}-{number}"
+        versions[name] = {"sha": info["sha"]} if "sha" in info else {}
         return name
 
-    def _file_replaced(self, name: str) -> None:
-        """Give the version that ``name`` was swapped with its own name again."""
-        out = self.cfg.versions / name
+    def _end_swap(self, live: str) -> None:
+        """Give the version that the live one was swapped with its own name again, if that is still to do."""
+        swap = self.state.pop("swap", None)
+        if not swap or swap["new"] != live:  # Killed before the swap: then nothing has moved.
+            return
+        out = self.cfg.versions / live
         if out.is_symlink():  # The link from before the live version was a folder. What it led to is in its place.
             out.unlink()
         elif out.is_dir():
-            out.rename(self.cfg.versions / self.state["versions"][name]["replaces"])
+            out.rename(self.cfg.versions / swap["old"])
 
     def _take_out(self, left: dict[str, str | None], *, swap: bool) -> None:
         """Move names out of ~ into a folder that is kept like an old version.
@@ -828,6 +833,7 @@ class _Pass:
         if self.version:
             # What it replaced stays on record: if this switch is never reached, it is looked at again.
             versions[self.version] = {**versions.get(self.version, {}), "sha": self.applied, "left": now}
+            self.state["swap"] = {"new": name, "old": self.version}
         self.save()
         build.rename(cfg.versions / name)
         _flush(cfg.live, cfg.base)  # After a power cut the switch must not be there without the files.
@@ -837,8 +843,8 @@ class _Pass:
         finally:
             os.close(live)
             os.close(kept)
-        self._file_replaced(name)
-        self.state["live"], self.is_recorded = name, True
+        self._end_swap(name)
+        self.is_recorded = True
         versions[name]["early"] = [rel for rel in self.state["links"] if self._is_saved_over(rel)]
         self.version, self.applied, self.local = name, sha, files
 
@@ -1035,8 +1041,6 @@ def run_pass(cfg: Config, approve: Approver = is_owners_choice, *, installing: b
         work.notes.append(f"{postponed[:12]}: goes live once no sandboxed command is running, or after about {MAX_POSTPONED // 60} minutes")
     else:
         work.state.pop("postponed", None)
-    if work.is_put_back:
-        work.tell(f"something put the older version {work.version} back; the newest one is live again")
     for note in result.notes:
         work.tell(note)
     for rel, entry in result.lost.items():
