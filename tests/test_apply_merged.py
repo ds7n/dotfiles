@@ -119,6 +119,18 @@ class ApplyMerged(unittest.TestCase):
         (self.cfg.base / "state.json").write_text(json.dumps(state))
         (self.cfg.base / "apply-merged.py").write_text("print('v1')\n")
 
+    def linked_layout(self) -> str:
+        """The state the version before this one left: the live version is a link into the versions."""
+        self.install()
+        name = self.live_now()
+        (self.live / am.MARK).unlink()
+        self.live.rename(self.cfg.versions / name)
+        self.live.symlink_to(f"versions/{name}")
+        state = self.state()
+        del state["live"]
+        (self.cfg.base / "state.json").write_text(json.dumps(state))
+        return name
+
     def replace(self, rel: str, text: str) -> None:
         """Save a file as many editors do: the link in ~ becomes a regular file."""
         temp = self.home / "saving"
@@ -207,7 +219,7 @@ class ApplyMerged(unittest.TestCase):
 
     def test_missing_live_version_stops_a_pass_and_install_repairs_it(self) -> None:
         self.install()
-        self.live.unlink()
+        shutil.rmtree(self.live)
         with self.assertRaisesRegex(am.ApplyError, "is gone: run the install command"):
             self.run_pass()
         self.assertTrue((self.home / ".tmux.conf").is_symlink())
@@ -217,7 +229,15 @@ class ApplyMerged(unittest.TestCase):
     def test_link_that_leads_elsewhere_than_a_version_stops_a_pass(self) -> None:
         self.install()
         other = self.dir / "other"
-        shutil.copytree(self.live, other, symlinks=True)
+        self.live.rename(other)
+        self.live.symlink_to(other)
+        with self.assertRaisesRegex(am.ApplyError, "does not lead to a version"):
+            self.run_pass()
+
+    def test_link_to_a_folder_elsewhere_with_the_name_of_a_version_stops_a_pass(self) -> None:
+        name = self.linked_layout()
+        other = self.dir / "other" / name
+        shutil.copytree(self.cfg.versions / name, other, symlinks=True)
         self.live.unlink()
         self.live.symlink_to(other)
         with self.assertRaisesRegex(am.ApplyError, "does not lead to a version"):
@@ -234,13 +254,81 @@ class ApplyMerged(unittest.TestCase):
         links = {p: os.readlink(p) for p in self.home.rglob("*") if p.is_symlink() and not p.is_relative_to(self.cfg.live)}
         out = self.run_pass()
         self.assertEqual((out.applied, out.notes), (self.first, []))
-        self.assertTrue(self.live.is_symlink())
+        self.assertFalse(self.live.is_symlink())
         self.assertEqual(self.cfg.live.stat().st_mode & 0o777, 0o700)
         self.assertEqual({p: os.readlink(p) for p in links}, links)
         self.assertEqual((self.read(".tmux.conf"), self.read(".config/ghostty/config")), ("mine\n", "font\n"))
         self.assertEqual((self.cfg.versions / "before-switch/.tmux.conf").read_text(), "mine\n")
         sha = self.commit({".claude/CLAUDE.md": "new rules\n"})
         self.assertEqual((self.run_pass().applied, self.read(".claude/CLAUDE.md"), self.read(".tmux.conf")), (sha, "new rules\n", "mine\n"))
+
+    def test_link_to_a_version_becomes_a_real_folder_with_its_edits(self) -> None:
+        name = self.linked_layout()
+        (self.live / ".tmux.conf").write_text("mine\n")
+        out = self.run_pass()
+        self.assertEqual((out.applied, out.notes, self.live.is_symlink()), (self.first, [], False))
+        self.assertEqual([p.name for p in self.cfg.versions.iterdir()], [name])
+        self.assertEqual((self.read(".tmux.conf"), (self.cfg.versions / name / ".tmux.conf").read_text()), ("mine\n", "mine\n"))
+        live = self.live_now()
+        self.assertEqual((self.run_pass().notes, self.live_now()), ([], live))
+
+    def test_no_link_to_a_dotfile_ever_leads_somewhere_else(self) -> None:
+        # Claude Code renames a link to its settings when it resolves to another path than before.
+        self.install()
+        rels = (".claude/settings.json", ".claude/CLAUDE.md", ".tmux.conf")
+        before = {rel: (self.home / rel).resolve() for rel in rels}
+        self.assertEqual(before, {rel: self.live / rel for rel in rels})
+        self.commit({".claude/CLAUDE.md": "new rules\n"})
+        self.run_pass()
+        (self.live / ".tmux.conf").write_text("edit\n")
+        self.commit({".vimrc": "v\n"})
+        self.run_pass()
+        self.assertEqual({rel: (self.home / rel).resolve() for rel in rels}, before)
+        self.assertEqual((self.read(".claude/CLAUDE.md"), self.read(".tmux.conf")), ("new rules\n", "edit\n"))
+
+    def test_replaced_version_keeps_its_name_and_content(self) -> None:
+        self.install()
+        old = self.live_now()
+        self.commit({".tmux.conf": "new\n"})
+        self.run_pass()
+        self.assertEqual([p.name for p in self.cfg.versions.iterdir()], [old])
+        self.assertEqual(((self.cfg.versions / old / ".tmux.conf").read_text(), (self.cfg.versions / old / am.MARK).read_text()), (TMUX, old))
+        self.assertEqual((self.read(".tmux.conf"), self.live_now() > old), ("new\n", True))
+
+    def test_older_version_that_was_put_back_is_reported_and_replaced(self) -> None:
+        self.install()
+        old = self.live_now()
+        self.commit({".tmux.conf": "new\n"})
+        self.run_pass()
+        newer = self.live_now()
+        self.live.rename(self.cfg.versions / newer)
+        (self.cfg.versions / old).rename(self.live)
+        out = self.run_pass()
+        self.assertEqual(out.notes, [f"something put the older version {old} back; the newest one is live again"])
+        self.assertEqual((out.applied, self.read(".tmux.conf")), (self.git("rev-parse", "HEAD"), "new\n"))
+        self.assertEqual(self.run_pass().notes, [])
+
+    def test_live_folder_from_elsewhere_counts_as_edits_each_time(self) -> None:
+        self.install()
+        for number, name in enumerate(("before-switch", "before-switch-2"), 1):
+            (self.live / am.MARK).unlink()
+            (self.live / ".tmux.conf").write_text(f"{number}\n")
+            self.assertEqual(self.run_pass().notes, [])
+            self.assertEqual((self.read(".tmux.conf"), (self.cfg.versions / name / ".tmux.conf").read_text()), (f"{number}\n",) * 2)
+
+    def test_marker_with_an_unknown_name_is_not_believed(self) -> None:
+        self.install()
+        (self.live / am.MARK).write_text("../../elsewhere")
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertIn(self.live_now(), self.state()["versions"])
+        self.assertEqual((self.read(".tmux.conf"), (self.cfg.versions / "before-switch").is_dir()), (TMUX, True))
+
+    def test_marker_is_never_a_dotfile(self) -> None:
+        self.install()
+        self.commit({am.MARK: "from the repo\n", ".vimrc": "v\n"})
+        self.assertEqual(self.run_pass().notes, [])
+        self.assertFalse(os.path.lexists(self.home / am.MARK))
+        self.assertEqual((self.live_now() in self.state()["versions"], self.read(".vimrc")), (True, "v\n"))
 
     def test_conversion_together_with_an_update_removes_the_old_link(self) -> None:
         self.old_layout()
@@ -318,13 +406,10 @@ class ApplyMerged(unittest.TestCase):
         self.commit({".claude/dir": "now a file\n"})
 
     def run_or_layout(self) -> None:
-        if self.converting:
-            self.old_layout()
-        else:
-            self.install()
+        self.start_layout()
 
-    def check_kills(self, *, converting: bool) -> None:
-        self.converting = converting
+    def check_kills(self, start_layout: Callable[[], Any]) -> None:
+        self.start_layout = start_layout
         self.update_with_everything()
         start = self.dir / "start"
         shutil.copytree(self.home, start, symlinks=True)
@@ -355,10 +440,13 @@ class ApplyMerged(unittest.TestCase):
         self.assertGreater(step, 40)
 
     def test_update_killed_anywhere_is_old_or_new_and_the_next_pass_finishes_it(self) -> None:
-        self.check_kills(converting=False)
+        self.check_kills(self.install)
 
     def test_conversion_killed_anywhere_is_old_or_new_and_the_next_pass_finishes_it(self) -> None:
-        self.check_kills(converting=True)
+        self.check_kills(self.old_layout)
+
+    def test_conversion_of_a_link_killed_anywhere_is_old_or_new_and_the_next_pass_finishes_it(self) -> None:
+        self.check_kills(self.linked_layout)
 
     def test_killed_update_that_is_reverted_leaves_nothing_behind(self) -> None:
         self.install()
@@ -752,14 +840,14 @@ class ApplyMerged(unittest.TestCase):
     def test_save_over_the_link_at_the_last_moment_before_the_switch_meets_the_merge(self) -> None:
         self.install()
         self.commit({".tmux.conf": "merged\n"})
-        real = Path.replace
+        real = am._rename
 
-        def late(path: Path, target: Any) -> Any:
-            if path.name == ".next":
+        def late(folder: int, first: str, to: int, second: str, **kwargs: Any) -> None:
+            if second == self.live.name:
                 self.replace(".tmux.conf", "editor\n")
-            return real(path, target)
+            real(folder, first, to, second, **kwargs)
 
-        with mock.patch.object(Path, "replace", late):
+        with mock.patch.object(am, "_rename", side_effect=late):
             self.run_pass()
         self.run_pass()
         self.assertEqual((self.read(".tmux.conf"), self.saved()), ("merged\n", {".tmux.conf": "editor\n"}))
@@ -786,7 +874,7 @@ class ApplyMerged(unittest.TestCase):
             with mock.patch.object(Path, "rename", side_effect=RuntimeError("stopped")), self.assertRaisesRegex(RuntimeError, "stopped"):
                 self.run_pass()
             self.run_pass()
-        kept = sorted(p.read_text() for p in self.cfg.versions.glob("*/.vimrc"))
+        kept = sorted(p.read_text() for p in [*self.cfg.versions.glob("*/.vimrc"), self.live / ".vimrc"])
         self.assertEqual(kept, ["0\n", "1\n", "2\n"])
 
     def test_deletion_during_a_switch_survives_a_stopped_pass(self) -> None:
@@ -813,7 +901,7 @@ class ApplyMerged(unittest.TestCase):
                 self.replace(".tmux.conf", f"{number}\n")
                 self.run_pass()
         names = [p.name for p in self.cfg.versions.iterdir()]
-        self.assertEqual((sum("taken" in name for name in names), sum("taken" not in name for name in names)), (4, 4))
+        self.assertEqual((sum("taken" in name for name in names), sum("taken" not in name for name in names)), (4, 3))
 
     def test_versions_folder_that_is_a_link_is_refused(self) -> None:
         other = self.dir / "other"
@@ -859,7 +947,7 @@ class ApplyMerged(unittest.TestCase):
 
     def test_cleaning_up_an_old_version_deletes_nothing_live(self) -> None:
         self.install()
-        old = self.live.resolve()
+        old = self.cfg.versions / self.live_now()
         self.commit({".vimrc": "v\n"})
         self.run_pass()
         self.run_pass()
@@ -972,7 +1060,7 @@ class ApplyMerged(unittest.TestCase):
 
     def test_unreadable_old_version_does_not_stop_updates(self) -> None:
         self.install()
-        old = self.live.resolve()
+        old = self.cfg.versions / self.live_now()
         self.commit({".vimrc": "v\n"})
         self.run_pass()
         (old / ".claude").chmod(0)
@@ -1104,7 +1192,7 @@ class ApplyMerged(unittest.TestCase):
         self.assertEqual([note.split(":")[0] for note in notes], [".local/share", ".ssh/apply-merged/state.json"])
         self.assertEqual(self.read(".ssh/config"), "fine\n")
         self.assertEqual(self.state()["applied"], self.git("rev-parse", "HEAD"))
-        self.assertTrue(self.live.is_symlink())
+        self.assertFalse(self.live.is_symlink())
 
     def test_install_changes_nothing_through_a_linked_folder(self) -> None:
         other = self.dir / "other"
@@ -1184,16 +1272,16 @@ class ApplyMerged(unittest.TestCase):
             for number in range(5):
                 self.commit({".tmux.conf": f"{number}\n"})
                 self.run_pass()
-        kept = sorted((p / ".tmux.conf").read_text() for p in self.cfg.versions.iterdir())
+        kept = sorted((p / ".tmux.conf").read_text() for p in [*self.cfg.versions.iterdir(), self.live])
         self.assertEqual((kept, len(self.state()["versions"])), (["2\n", "3\n", "4\n"], 3))
         self.assertEqual(self.read(".tmux.conf"), "4\n")
 
     def test_pass_without_changes_builds_nothing(self) -> None:
         self.install()
-        before = os.readlink(self.live)
+        before = self.live_now()
         sha = self.commit({"README.md": "r"}, root=".")
-        self.assertEqual((self.run_pass().applied, os.readlink(self.live)), (sha, before))
-        self.assertEqual(self.state()["versions"][Path(before).name]["sha"], sha)
+        self.assertEqual((self.run_pass().applied, self.live_now()), (sha, before))
+        self.assertEqual(self.state()["versions"][before]["sha"], sha)
         self.assertEqual(self.run_pass().applied, sha)
 
     def test_systemctl_failure_is_an_error(self) -> None:
@@ -1217,7 +1305,7 @@ class ApplyMerged(unittest.TestCase):
 
     # Sandboxed commands
     def live_now(self) -> str:
-        return os.readlink(self.live)
+        return (self.live / am.MARK).read_text()
 
     def test_an_update_waits_for_a_gap_between_sandboxed_commands(self) -> None:
         self.install()
@@ -1415,7 +1503,7 @@ class ApplyMerged(unittest.TestCase):
                 writer.write("mine\n")
 
         def during_a_switch() -> None:
-            old = self.live.resolve() / ".tmux.conf"
+            old = self.cfg.versions / self.live_now() / ".tmux.conf"
             self.commit({".claude/CLAUDE.md": "new rules\n"})
             self.run_pass()
             old.write_text("mine\n")
@@ -1442,7 +1530,7 @@ class ApplyMerged(unittest.TestCase):
         looks = [True, False, False]
         self.busy = lambda: looks.pop(0)
         self.run_pass()
-        self.assertEqual((looks, self.slept, self.live.is_symlink(), self.read(".tmux.conf")), ([], 2, True, "mine\n"))
+        self.assertEqual((looks, self.slept, self.live.is_symlink(), self.read(".tmux.conf")), ([], 2, False, "mine\n"))
 
     def test_a_pass_that_does_not_switch_does_not_wait_and_restores_links(self) -> None:
         def nothing() -> None:
@@ -1567,7 +1655,7 @@ class ApplyMerged(unittest.TestCase):
 
     def test_nothing_is_moved_or_saved_before_the_wait(self) -> None:
         self.install()
-        old = self.live.resolve() / ".tmux.conf"
+        old = self.cfg.versions / self.live_now() / ".tmux.conf"
         self.commit({".tmux.conf": "new\n"})
         self.run_pass()
         old.write_text("mine\n")  # Conflicts with what is live now.

@@ -30,12 +30,16 @@ request **you** merged, or whose last commit you approved on GitHub before an ag
 (theme and display data need no approval). It stops at the first commit without either, and
 asks GitHub about it again every ten minutes.
 
-Each update is built as a complete folder in `dotfiles-live/versions`; then `home` is pointed
-at it in one step, so an update is live as a whole or not at all. The last 20 are kept.
+Each update is built as a complete folder in `dotfiles-live/versions`, then swapped with
+`home` in one step, so an update is live as a whole or not at all. The last 20 are kept.
 
-An update waits for a moment when no agent is running a sandboxed command, for about 30
-minutes at most. Otherwise Claude Code can rename `~/.claude/settings.json`, `~/.claude/CLAUDE.md` and
-`~/.gitconfig` when that command ends. The next pass makes such missing links again.
+`home` is a real folder, not a link to a version. An open Claude Code session remembers where
+the links to its settings led. If one leads somewhere else later, it renames
+`~/.claude/settings.json`, `~/.claude/CLAUDE.md` or the link to the version after its next
+command. With the swap no link ever changes. The next pass makes missing links again.
+
+An update also waits for a moment when no agent is running a sandboxed command, for about 30
+minutes at most.
 
 | To... | Do |
 |---|---|
