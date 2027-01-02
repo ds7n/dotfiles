@@ -633,7 +633,7 @@ class _Pass:
         if spare.is_symlink():  # Both left by the job from when the live version was a link.
             spare.unlink()
         elif spare.is_dir():
-            spare.rename(self.cfg.versions / BEFORE)
+            spare.rename(self.cfg.versions / self._free_before())
         if root.is_symlink():
             name = PurePosixPath(os.readlink(root)).name
             folder = self.cfg.versions / name
@@ -652,11 +652,16 @@ class _Pass:
             self.is_recorded = True
             return name
         # Not put there by this job. What is in it counts as edits, of the version it is a copy of if that is known.
+        name = self._free_before()
+        versions[name] = {"sha": info["sha"]} if is_built else {}
+        return name
+
+    def _free_before(self) -> str:
+        """Name a folder this job did not build, without meeting one from an earlier time."""
         name, number = BEFORE, 1
         while os.path.lexists(self.cfg.versions / name):
             number += 1
             name = f"{BEFORE}-{number}"
-        versions[name] = {"sha": info["sha"]} if is_built else {}
         return name
 
     def _end_swap(self, live: str) -> None:
