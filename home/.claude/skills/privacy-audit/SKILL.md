@@ -33,9 +33,11 @@ Run the read-only detector from inside the target repo:
 ~/.claude/skills/privacy-audit/scan.sh [extra_term ...]
 ```
 
-It modifies nothing. Exit code 1 = findings, 0 = clean. Extra args add
+It modifies nothing. Exit code 1 = findings, 0 = clean, 2 = part of it
+could not be searched, so never call that clean. Extra args add
 case-insensitive personal terms (e.g. a prior employer, a real name not in
-git config). Pipe to a file to triage: `scan.sh > /tmp/privacy.txt`.
+git config). The report quotes what it finds, so to triage it from a file, save it in a
+folder only you can read: `mktemp -d` prints one, then `scan.sh > DIR/privacy.txt`.
 
 ## What it checks
 
@@ -43,6 +45,17 @@ git config). Pipe to a file to triage: `scan.sh > /tmp/privacy.txt`.
 `user.name` tokens + `user.email` + domain, `$USER`, `$HOME` basename, `$PWD`
 ancestor components, git remote hosts, `hostname`. The repo/project name and
 common words (server, main, test, github.com, …) are excluded to cut noise.
+
+**Never-allowed terms**, from `~/.config/privacy-audit/terms` (one per line, `#` for
+comments). Any hit is a real leak, never benign. They match in any case and inside longer
+words, so a domain also catches its subdomains. `find_terms.py` reads every object git can
+reach (file contents, link targets, file names, commits, tags), the working tree, and branch
+and tag names. It does not look inside archives or other encoded files,
+ignored files, or repos inside this one. To see which commits
+hold a blob it lists: `git log --all --find-object=ID`; for a file name: `git log --all -- NAME`.
+
+The terms file is private to the machine: never copy it, or a term from it, into a repo, a
+commit message or a PR. If the scan warns that the file is missing, say so in the report.
 
 **Fixed pattern library** (same for everyone):
 
@@ -58,6 +71,30 @@ common words (server, main, test, github.com, …) are excluded to cut noise.
 Each category is scanned in the **working tree** (tracked + untracked,
 ignoring `.gitignore`d files) and across **all history blobs**
 (`git rev-list --all`).
+
+## Text on GitHub
+
+The scan cannot see PR and issue text, which is as public as the code. For a repo on
+GitHub, make a folder only you can read with `mktemp -d` and put the path it prints in
+place of `DIR`. Then download each of these with its own `gh` command:
+
+```bash
+gh api -X GET repos/OWNER/REPO/issues -f state=all -f per_page=100 --paginate --jq '.[].title, .[].body' > "DIR/text-1"
+gh api -X GET repos/OWNER/REPO/issues/comments -f per_page=100 --paginate --jq '.[].body' > "DIR/text-2"
+gh api -X GET repos/OWNER/REPO/pulls/comments -f per_page=100 --paginate --jq '.[].body' > "DIR/text-3"
+```
+
+Then search them locally (never send a term to GitHub's search):
+
+```bash
+~/.claude/skills/privacy-audit/find_terms.py "DIR"/text-*
+```
+
+Delete that folder afterwards.
+
+Editing a PR keeps the old text in its edit history until it is deleted there. After a
+history rewrite, GitHub still serves the old commits through `refs/pull/*` until GitHub
+Support removes them.
 
 ## Interpreting results
 

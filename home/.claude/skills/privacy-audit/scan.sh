@@ -3,7 +3,7 @@
 # data in a git repo's working tree AND full git history.
 #
 # It NEVER modifies files, refs, or history. Output is a categorized report on
-# stdout; exit code 1 if any findings, 0 if clean.
+# stdout; exit code 1 if any findings, 0 if clean, 2 if something could not be searched.
 #
 # Usage:
 #   scan.sh [extra_term ...]
@@ -14,10 +14,16 @@
 #   - git config user.name tokens + user.email + email domain
 #   - $USER, basename of $HOME, $PWD path components
 #   - git remote hosts, `hostname`
+# Terms that must never appear in any repo come from a private file on this machine (one
+# per line, # for comments): $PRIVACY_TERMS_FILE, default ~/.config/privacy-audit/terms.
+# find_terms.py, next to this script, searches for them in everything git holds.
 # Plus a fixed pattern library: home/abs paths, RFC1918 + link-local IPs,
 # secrets/keys/tokens, .env files, and email addresses.
 
 set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+START="$PWD"
 
 if ! git rev-parse --git-dir >/dev/null 2>&1; then
   echo "privacy-audit: not inside a git repository" >&2
@@ -82,6 +88,13 @@ done
 PERSONAL_RE=""
 [ -n "$PERSONAL_ALT" ] && PERSONAL_RE="\\b(${PERSONAL_ALT})\\b"
 
+# Scan the whole repo even when started in a subfolder: git grep only looks below the
+# current folder. A bare repo has no top level and needs no cd.
+root="$(git rev-parse --show-toplevel 2>/dev/null)"
+if [ -n "$root" ]; then
+  cd "$root" || exit 2
+fi
+
 # ---------------------------------------------------------------------------
 # 2. Fixed pattern library (same for every user).
 # ---------------------------------------------------------------------------
@@ -92,26 +105,28 @@ EMAIL_RE='[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
 
 FOUND=0
 
-# scan_tree CATEGORY REGEX  — working tree (tracked + untracked, skip ignored)
+# scan_tree CATEGORY REGEX: working tree (tracked + untracked, skip ignored)
 scan_tree() {
   local cat="$1" re="$2" out
   [ -n "$re" ] || return 0
-  out="$(git grep -I -n -E -i --untracked -e "$re" -- . 2>/dev/null | grep -vF 'privacy-audit-report.md' | head -100)"
+  out="$(git grep -I -n -E -i --untracked -e "$re" -- . ':(exclude,glob)**/privacy-audit-report.md' 2>/dev/null | head -100)"
   if [ -n "$out" ]; then
     FOUND=1
-    printf '\n## %s — working tree\n%s\n' "$cat" "$out"
+    printf '\n## %s, working tree\n%s\n' "$cat" "$out"
     [ "$(printf '%s\n' "$out" | wc -l)" -ge 100 ] && printf '  ... (truncated at 100)\n'
   fi
 }
 
-# scan_history CATEGORY REGEX — every blob across all refs
+# scan_history CATEGORY REGEX: every blob across all refs
 scan_history() {
   local cat="$1" re="$2" out
   [ -n "$re" ] || return 0
-  out="$(git grep -I -n -E -i -e "$re" $(git rev-list --all 2>/dev/null) 2>/dev/null | head -60)"
+  # xargs: a long history would not fit on one command line, and would look clean.
+  out="$(git rev-list --all 2>/dev/null \
+    | xargs -r git grep -I -n -E -i -e "$re" 2>/dev/null | head -60)"
   if [ -n "$out" ]; then
     FOUND=1
-    printf '\n## %s — git HISTORY\n%s\n' "$cat" "$out"
+    printf '\n## %s, git HISTORY\n%s\n' "$cat" "$out"
     [ "$(printf '%s\n' "$out" | wc -l)" -ge 60 ] && printf '  ... (truncated at 60)\n'
   fi
 }
@@ -127,6 +142,15 @@ echo "## Commit identities in history"
 printf '%s\n' "$ids"
 
 # 4. Run all scans (working tree + history).
+INCOMPLETE=0
+echo
+# From where the user started, because $PRIVACY_TERMS_FILE can be a relative path.
+(cd "$START" && python3 -I -B "$HERE/find_terms.py")
+case $? in
+  0) ;;
+  1) FOUND=1 ;;
+  *) INCOMPLETE=1 ;;
+esac
 for pair in "Personal/local terms|$PERSONAL_RE" \
             "Filesystem paths|$PATH_RE" \
             "Private IP addresses|$IP_RE" \
@@ -149,7 +173,10 @@ if [ -n "$env_tree$env_hist" ]; then
 fi
 
 echo
-if [ "$FOUND" -eq 0 ]; then
+if [ "$INCOMPLETE" -ne 0 ]; then
+  echo "RESULT: incomplete, see the warnings above. Anything listed is real, but more may be hidden."
+  exit 2
+elif [ "$FOUND" -eq 0 ]; then
   echo "RESULT: clean — no personal/private/local data found in tree or history."
   exit 0
 else
