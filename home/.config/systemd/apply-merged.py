@@ -643,11 +643,12 @@ class _Pass:
         if not root.is_dir():
             return None
         mark = _read(root / MARK)
-        name = os.fsdecode(mark.data) if mark else ""
+        name = os.fsdecode(mark.data) if mark and mark.mode != "120000" else ""
         self._end_swap(name)
         versions = self.state.setdefault("versions", {})
         info = versions.get(name, {})
-        if "replaces" in info and not os.path.lexists(self.cfg.versions / name):
+        is_built = "replaces" in info  # Not so for a folder that was only found or moved out of ~.
+        if is_built and not os.path.lexists(self.cfg.versions / name):
             self.is_recorded = True
             return name
         # Not put there by this job. What is in it counts as edits, of the version it is a copy of if that is known.
@@ -655,7 +656,7 @@ class _Pass:
         while os.path.lexists(self.cfg.versions / name):
             number += 1
             name = f"{BEFORE}-{number}"
-        versions[name] = {"sha": info["sha"]} if "sha" in info else {}
+        versions[name] = {"sha": info["sha"]} if is_built else {}
         return name
 
     def _end_swap(self, live: str) -> None:

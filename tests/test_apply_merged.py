@@ -343,6 +343,39 @@ class ApplyMerged(unittest.TestCase):
             self.assertEqual(self.run_pass().notes, [])
             self.assertEqual((self.read(".tmux.conf"), (self.cfg.versions / name / ".tmux.conf").read_text()), (f"{number}\n",) * 2)
 
+    def test_marker_that_is_not_from_a_built_version_replays_no_old_merge(self) -> None:
+        for how in ("before-switch", "taken", "link to a built version", "unknown"):
+            with self.subTest(how):
+                self.setUp()
+                self.old_layout()
+                self.run_pass()
+                built = self.live_now()
+                self.replace(".claude/CLAUDE.md", "my rules\n")
+                self.run_pass()
+                taken = next(name for name in self.state()["versions"] if name.endswith("-taken"))
+                self.commit({".tmux.conf": "merged\n"})
+                self.run_pass()
+                (self.live / ".tmux.conf").write_text("mine\n")
+                mark = self.live / am.MARK
+                mark.unlink()
+                if how.startswith("link"):
+                    mark.symlink_to(built)
+                else:
+                    mark.write_text({"taken": taken}.get(how, how))
+                self.assertEqual(self.run_pass().notes, [])
+                self.assertEqual((self.read(".tmux.conf"), self.read(".claude/CLAUDE.md"), self.saved()), ("mine\n", "my rules\n", {}))
+
+    def test_going_back_by_hand_keeps_the_edits_of_the_newer_version_out_of_the_live_one(self) -> None:
+        self.install()
+        old = self.live_now()
+        self.replace(".tmux.conf", "mine\n")
+        self.run_pass()
+        newer = self.live_now()
+        self.live.rename(self.cfg.versions / newer)
+        (self.cfg.versions / old).rename(self.live)
+        self.assertEqual((self.run_pass().notes, self.read(".tmux.conf")), ([], TMUX))
+        self.assertEqual((self.cfg.versions / newer / ".tmux.conf").read_text(), "mine\n")
+
     def test_marker_name_is_reserved_in_the_repo_and_in_the_live_folder(self) -> None:
         for rel in (am.MARK, f"{am.MARK}/file"):
             with self.subTest(rel):

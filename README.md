@@ -51,6 +51,9 @@ minutes at most.
 - **Local edits:** editing `~/.tmux.conf` and friends still works at once. The edits are carried
   along and combined with later changes. If they conflict, the merged version wins and yours is
   saved in `~/.ssh/apply-merged/backup/`; the status lists it under `recent`.
+- **Going back by hand:** move `home` into `versions/` and one of the versions there to `home`.
+  Its content is live at once, without local edits that are only in newer versions; those stay in
+  `versions/`. Merged changes are applied to it again by the next pass, so revert one on GitHub first.
 - **Your own file where a new link goes:** renamed to `<name>.before-dotfiles`.
 - **Don't run `install.sh`** on such a machine: it links `~` back to the checkout.
 
