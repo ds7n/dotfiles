@@ -269,6 +269,19 @@ class ApplyMerged(unittest.TestCase):
         live = self.live_now()
         self.assertEqual((self.run_pass().notes, self.live_now()), ([], live))
 
+    def test_leftover_next_folder_does_not_meet_an_earlier_one(self) -> None:
+        # An open Claude Code session put the old link back after the live version became a folder.
+        self.linked_layout()
+        for folder, text in ((self.cfg.versions / "before-switch", "earlier\n"), (self.cfg.live / ".next", "leftover\n")):
+            folder.mkdir()
+            (folder / ".tmux.conf").write_text(text)
+        sha = self.commit({".vimrc": "v\n"})
+        out = self.run_pass()
+        self.assertEqual((out.applied, out.notes, self.live.is_symlink(), self.read(".vimrc")), (sha, [], False, "v\n"))
+        kept = [(self.cfg.versions / name / ".tmux.conf").read_text() for name in ("before-switch", "before-switch-2")]
+        self.assertEqual(kept, ["earlier\n", "leftover\n"])
+        self.assertFalse((self.cfg.live / ".next").exists())
+
     def test_no_link_to_a_dotfile_ever_leads_somewhere_else(self) -> None:
         # Claude Code renames a link to its settings when it resolves to another path than before.
         self.install()
